@@ -1,0 +1,105 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { DbClient } from '../db/client.js';
+import { getHealthSummary } from '../services/analytics.service.js';
+import { getUserProfile } from '../services/auth.service.js';
+import { listBodyMeasurements } from '../services/body.service.js';
+import { compactJson } from './format.js';
+import { registerAnalyticsTools } from './tools/analytics.tools.js';
+import { registerHealthTools } from './tools/health.tools.js';
+import { registerMealTools } from './tools/meals.tools.js';
+
+export function createHealthMcpServer(db: DbClient, userId: string): McpServer {
+  const server = new McpServer({
+    name: 'health-hub-mcp',
+    version: '1.0.0',
+  });
+
+  // Register all 10 tools
+  registerMealTools(server, db, userId);
+  registerHealthTools(server, db, userId);
+  registerAnalyticsTools(server, db, userId);
+
+  // Register all 3 resources
+  server.resource(
+    'summary-last-7-days',
+    'health://summary/last-7-days',
+    {
+      description: 'Health summary analytics for the last 7 days',
+      mimeType: 'application/json',
+    },
+    async (uri) => {
+      const data = await getHealthSummary(db, userId, { days: 7 });
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'application/json',
+            text: JSON.stringify(compactJson(data)),
+          },
+        ],
+      };
+    },
+  );
+
+  server.resource(
+    'summary-last-30-days',
+    'health://summary/last-30-days',
+    {
+      description: 'Health summary analytics for the last 30 days',
+      mimeType: 'application/json',
+    },
+    async (uri) => {
+      const data = await getHealthSummary(db, userId, { days: 30 });
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'application/json',
+            text: JSON.stringify(compactJson(data)),
+          },
+        ],
+      };
+    },
+  );
+
+  server.resource(
+    'profile',
+    'health://profile',
+    {
+      description: 'User timezone and latest recorded weight/height/body fat',
+      mimeType: 'application/json',
+    },
+    async (uri) => {
+      const [profile, measurements] = await Promise.all([
+        getUserProfile(db, userId),
+        listBodyMeasurements(db, userId),
+      ]);
+      const latestWeight = [...measurements].reverse().find((m) => m.weight_kg !== null);
+      const latestHeight = [...measurements].reverse().find((m) => m.height_m !== null);
+      const latestFat = [...measurements].reverse().find((m) => m.body_fat_pct !== null);
+
+      const data = {
+        user_id: profile.id,
+        display_name: profile.display_name,
+        default_timezone: profile.default_timezone,
+        latest_weight_kg: latestWeight?.weight_kg ?? null,
+        latest_weight_date: latestWeight?.measure_date ?? null,
+        latest_height_m: latestHeight?.height_m ?? null,
+        latest_body_fat_pct: latestFat?.body_fat_pct ?? null,
+        latest_bmi: latestWeight?.bmi ?? null,
+      };
+
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'application/json',
+            text: JSON.stringify(compactJson(data)),
+          },
+        ],
+      };
+    },
+  );
+
+  return server;
+}

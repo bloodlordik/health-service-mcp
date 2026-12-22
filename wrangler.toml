@@ -1,0 +1,16 @@
+name = "health-hub"
+main = "src/entry/worker.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+JWT_ACCESS_TTL_SEC = "3600"
+JWT_REFRESH_TTL_SEC = "2592000"
+ALLOW_REGISTRATION = "true"
+CORS_ORIGINS = "*"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "health-hub-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "src/db/migrations"

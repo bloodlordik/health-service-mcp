@@ -1,0 +1,143 @@
+import { OpenAPIHono } from '@hono/zod-openapi';
+import { apiReference } from '@scalar/hono-api-reference';
+import { cors } from 'hono/cors';
+import { authMiddleware, requireScope } from '../auth/middleware.js';
+import { AppError } from '../core/errors.js';
+import type { AppBindings } from '../core/types.js';
+import { checkDbHealth } from '../db/client.js';
+import { mcpHandler } from '../mcp/handler.js';
+import { createActivityRoutes } from './routes/activity.routes.js';
+import { createAnalyticsRoutes } from './routes/analytics.routes.js';
+import { createAuthRoutes } from './routes/auth.routes.js';
+import { createBodyRoutes } from './routes/body.routes.js';
+import { createMealsRoutes } from './routes/meals.routes.js';
+import { createSleepRoutes } from './routes/sleep.routes.js';
+import { createSyncRoutes } from './routes/sync.routes.js';
+
+export function createApp(): OpenAPIHono<AppBindings> {
+  const app = new OpenAPIHono<AppBindings>({
+    defaultHook: (result, c) => {
+      if (!result.success) {
+        return c.json(
+          {
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: 'Request validation failed',
+              details: result.error.issues,
+            },
+          },
+          422,
+        );
+      }
+    },
+  });
+
+  // Dynamic CORS based on injected AppConfig
+  app.use('*', async (c, next) => {
+    const origins = c.get('config').corsOrigins;
+    const handler = cors({
+      origin: origins.includes('*') ? '*' : origins,
+      allowHeaders: ['Content-Type', 'Authorization', 'mcp-session-id', 'Last-Event-ID'],
+      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      exposeHeaders: ['mcp-session-id'],
+    });
+    return handler(c, next);
+  });
+
+  // Global error handler
+  app.onError((err, c) => {
+    if (err instanceof AppError) {
+      return c.json(
+        {
+          error: {
+            code: err.code,
+            message: err.message,
+            ...(err.details !== undefined ? { details: err.details } : {}),
+          },
+        },
+        err.statusCode as 400 | 401 | 403 | 404 | 409 | 422 | 500,
+      );
+    }
+
+    console.error('Unhandled error:', err);
+    return c.json(
+      {
+        error: {
+          code: 'INTERNAL_ERROR',
+          message: 'Internal server error',
+        },
+      },
+      500,
+    );
+  });
+
+  // Public health check
+  app.get('/health', async (c) => {
+    const dbOk = await checkDbHealth(c.get('db'));
+    const status = dbOk ? 'ok' : 'degraded';
+    return c.json(
+      {
+        status,
+        runtime: c.get('runtime'),
+        db: dbOk ? 'ok' : 'error',
+      },
+      dbOk ? 200 : 503,
+    );
+  });
+
+  // OpenAPI 3.1 Security Scheme
+  app.openAPIRegistry.registerComponent('securitySchemes', 'BearerAuth', {
+    type: 'http',
+    scheme: 'bearer',
+    bearerFormat: 'JWT',
+    description: 'JWT access token or long-lived API token (hh_live_...)',
+  });
+
+  // API v1 Routes
+  const v1 = new OpenAPIHono<AppBindings>();
+  v1.route('/auth', createAuthRoutes());
+  v1.route('/meals', createMealsRoutes());
+  v1.route('/', createActivityRoutes());
+  v1.route('/sleep', createSleepRoutes());
+  v1.route('/body-measurements', createBodyRoutes());
+  v1.route('/', createSyncRoutes());
+  v1.route('/analytics', createAnalyticsRoutes());
+  app.route('/api/v1', v1);
+
+  // Embedded MCP Server (Streamable HTTP) protected by Bearer JWT or hh_live_ API token
+  app.all('/mcp', authMiddleware, requireScope('mcp'), mcpHandler);
+
+  // OpenAPI 3.1 JSON spec & Scalar interactive docs
+  app.doc31('/openapi.json', {
+    openapi: '3.1.0',
+    info: {
+      title: 'Health Hub API & MCP Server',
+      version: '1.0.0',
+      description:
+        'AI-oriented personal health backend for nutrition, activity, sleep, and body measurements. Includes REST API v1 and Streamable HTTP MCP server at /mcp.',
+    },
+    servers: [{ url: '/', description: 'Current server' }],
+  });
+
+  app.get(
+    '/docs',
+    apiReference({
+      url: '/openapi.json',
+      pageTitle: 'Health Hub API Docs',
+    }),
+  );
+
+  app.notFound((c) =>
+    c.json(
+      {
+        error: {
+          code: 'NOT_FOUND',
+          message: `Route not found: ${c.req.method} ${c.req.path}`,
+        },
+      },
+      404,
+    ),
+  );
+
+  return app;
+}

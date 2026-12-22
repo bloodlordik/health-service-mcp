@@ -1,0 +1,163 @@
+import { describe, expect, it } from 'vitest';
+import { createTestApp, registerTestUser } from './helpers.js';
+
+async function rpc(
+  app: Awaited<ReturnType<typeof createTestApp>>['app'],
+  token: string,
+  method: string,
+  params: Record<string, unknown> = {},
+  id = 1,
+) {
+  return app.request('/mcp', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id,
+      method,
+      params,
+    }),
+  });
+}
+
+describe('Embedded MCP Server', () => {
+  it('rejects unauthenticated requests with 401', async () => {
+    const ctx = await createTestApp();
+    try {
+      const res = await ctx.app.request('/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      });
+      expect(res.status).toBe(401);
+    } finally {
+      ctx.close();
+    }
+  });
+
+  it('supports initialize, tools/list, tools/call (log_meal/get_meals/get_health_summary/get_nutrition_analytics), and resources/read', async () => {
+    const ctx = await createTestApp();
+    try {
+      const user = await registerTestUser(ctx.app);
+      const token = user.access_token;
+
+      // initialize
+      const initRes = await rpc(ctx.app, token, 'initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'vitest', version: '1.0.0' },
+      });
+      expect(initRes.status).toBe(200);
+      const initJson = await initRes.json<{ result: { serverInfo: { name: string } } }>();
+      expect(initJson.result.serverInfo.name).toBe('health-hub-mcp');
+
+      // tools/list
+      const toolsRes = await rpc(ctx.app, token, 'tools/list');
+      expect(toolsRes.status).toBe(200);
+      const toolsJson = await toolsRes.json<{ result: { tools: Array<{ name: string }> } }>();
+      const toolNames = toolsJson.result.tools.map((t) => t.name).sort();
+      expect(toolNames).toEqual([
+        'delete_meal',
+        'get_health_period',
+        'get_health_summary',
+        'get_meals',
+        'get_nutrition_analytics',
+        'log_activity',
+        'log_body_measurement',
+        'log_meal',
+        'log_sleep',
+        'update_meal',
+      ]);
+
+      // tools/call -> log_meal
+      const logRes = await rpc(ctx.app, token, 'tools/call', {
+        name: 'log_meal',
+        arguments: {
+          eaten_at: '2026-12-10T08:30:00+07:00',
+          meal_type: 'breakfast',
+          title: 'Oatmeal with eggs',
+          items: [
+            {
+              name: 'Oatmeal',
+              weight_g: 250,
+              calories_kcal: 300,
+              protein_g: 10,
+              fat_g: 6,
+              carbs_g: 50,
+              fiber_g: 6,
+            },
+            {
+              name: 'Boiled eggs',
+              weight_g: 110,
+              calories_kcal: 155,
+              protein_g: 13,
+              fat_g: 10.5,
+              carbs_g: 1,
+            },
+          ],
+        },
+      });
+      expect(logRes.status).toBe(200);
+      const logJson = await logRes.json<{ result: { content: Array<{ text: string }> } }>();
+      const loggedMeal = JSON.parse(logJson.result.content[0]!.text) as {
+        id: string;
+        total_calories_kcal: number;
+      };
+      expect(loggedMeal.total_calories_kcal).toBe(455);
+
+      // tools/call -> get_meals
+      const getMealsRes = await rpc(ctx.app, token, 'tools/call', {
+        name: 'get_meals',
+        arguments: { from: '2026-12-10', to: '2026-12-10' },
+      });
+      expect(getMealsRes.status).toBe(200);
+      const gmJson = await getMealsRes.json<{ result: { content: Array<{ text: string }> } }>();
+      const gmData = JSON.parse(gmJson.result.content[0]!.text) as { count: number };
+      expect(gmData.count).toBe(1);
+
+      // tools/call -> get_health_summary
+      const sumRes = await rpc(ctx.app, token, 'tools/call', {
+        name: 'get_health_summary',
+        arguments: { from: '2026-12-10', to: '2026-12-10' },
+      });
+      expect(sumRes.status).toBe(200);
+      const sumJson = await sumRes.json<{ result: { content: Array<{ text: string }> } }>();
+      const sumData = JSON.parse(sumJson.result.content[0]!.text) as {
+        nutrition: { avg_calories_kcal: number };
+      };
+      expect(sumData.nutrition.avg_calories_kcal).toBe(455);
+
+      // tools/call -> get_nutrition_analytics
+      const nutRes = await rpc(ctx.app, token, 'tools/call', {
+        name: 'get_nutrition_analytics',
+        arguments: { from: '2026-12-10', to: '2026-12-10' },
+      });
+      expect(nutRes.status).toBe(200);
+      const nutJson = await nutRes.json<{ result: { content: Array<{ text: string }> } }>();
+      const nutData = JSON.parse(nutJson.result.content[0]!.text) as {
+        averages: { calories_kcal: number };
+      };
+      expect(nutData.averages.calories_kcal).toBe(455);
+
+      // resources/read -> health://profile
+      const profRes = await rpc(ctx.app, token, 'resources/read', {
+        uri: 'health://profile',
+      });
+      expect(profRes.status).toBe(200);
+      const profJson = await profRes.json<{ result: { contents: Array<{ text: string }> } }>();
+      const profile = JSON.parse(profJson.result.contents[0]!.text) as {
+        default_timezone: string;
+      };
+      expect(profile.default_timezone).toBe('Asia/Krasnoyarsk');
+    } finally {
+      ctx.close();
+    }
+  });
+});
