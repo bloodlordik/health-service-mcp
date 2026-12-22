@@ -4,9 +4,14 @@ import type { AppBindings } from '../../core/types.js';
 import {
   getDailySeries,
   getHealthSummary,
+  getLabAnalytics,
   getNutritionAnalytics,
 } from '../../services/analytics.service.js';
-import { DateStringSchema, parseBoolQuery } from '../schemas.js';
+import {
+  DateStringSchema,
+  LabAnalyticsResponseSchema,
+  parseBoolQuery,
+} from '../schemas.js';
 
 export function createAnalyticsRoutes(): OpenAPIHono<AppBindings> {
   const app = new OpenAPIHono<AppBindings>();
@@ -106,6 +111,55 @@ export function createAnalyticsRoutes(): OpenAPIHono<AppBindings> {
       from: query.from,
       to: query.to,
       days: query.days,
+    });
+    return c.json(result, 200);
+  });
+
+  const labsRoute = createRoute({
+    method: 'get',
+    path: '/labs',
+    tags: ['Analytics'],
+    summary: 'Lab test results history and trend analytics for selected biomarkers',
+    security: [{ BearerAuth: [] }],
+    request: {
+      query: z.object({
+        biomarker_ids: z.string().optional(),
+        names: z.string().optional(),
+        category: z.string().optional(),
+        from: DateStringSchema.optional(),
+        to: DateStringSchema.optional(),
+        days: z.coerce.number().int().min(1).max(3650).optional(),
+        limit_per_biomarker: z.coerce.number().int().min(1).max(200).optional(),
+      }),
+    },
+    responses: {
+      200: {
+        description: 'Lab analytics and history per biomarker',
+        content: { 'application/json': { schema: LabAnalyticsResponseSchema } },
+      },
+    },
+  });
+
+  app.openapi(labsRoute, async (c) => {
+    const userId = getAuthUserId(c);
+    const query = c.req.valid('query');
+    const parseList = (raw?: string): string[] | undefined => {
+      if (!raw) return undefined;
+      const parts = raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return parts.length > 0 ? parts : undefined;
+    };
+
+    const result = await getLabAnalytics(c.get('db'), userId, {
+      biomarker_ids: parseList(query.biomarker_ids),
+      names: parseList(query.names),
+      category: query.category,
+      from: query.from,
+      to: query.to,
+      days: query.days,
+      limit_per_biomarker: query.limit_per_biomarker,
     });
     return c.json(result, 200);
   });

@@ -9,6 +9,14 @@ import { getUserTimezone } from './auth.service.js';
 import { listDailyActivity, listWorkouts } from './activity.service.js';
 import { listBloodPressureRecords } from './blood-pressure.service.js';
 import { listBodyMeasurements } from './body.service.js';
+import {
+  getLabCatalog,
+  listLabResults,
+  normalizeLabName,
+  normalizeUnit,
+  type LabResultDto,
+  type LabStatus,
+} from './labs.service.js';
 import { listMeals, type MealType } from './meals.service.js';
 import { listDailyNutrition } from './nutrition.service.js';
 import { listSleepSessions } from './sleep.service.js';
@@ -469,7 +477,24 @@ export async function getHealthSummary(
   params: AnalyticsRangeParams & { compare_previous_period?: boolean } = {},
 ) {
   const { from, to, days, series } = await getDailySeries(db, userId, params);
-  const current = summarizeSeriesSlice(series);
+  const [current, labRows] = await Promise.all([
+    Promise.resolve(summarizeSeriesSlice(series)),
+    listLabResults(db, userId, { from, to }),
+  ]);
+  const labBiomarkerIds = new Set<string>();
+  const labDates = new Set<string>();
+  let abnormalCount = 0;
+  for (const r of labRows) {
+    labBiomarkerIds.add(r.biomarker_id);
+    labDates.add(r.test_date);
+    if (r.status === 'low' || r.status === 'high') abnormalCount += 1;
+  }
+  const labsSummary = {
+    total_results: labRows.length,
+    distinct_biomarkers: labBiomarkerIds.size,
+    abnormal_count: abnormalCount,
+    test_dates: Array.from(labDates).sort(),
+  };
 
   // Half-period trend comparison
   const mid = Math.floor(series.length / 2);
@@ -578,6 +603,7 @@ export async function getHealthSummary(
     to,
     total_days: days,
     ...current,
+    labs: labsSummary,
     trends,
     ...(previousPeriod ? { previous_period: previousPeriod } : {}),
   };
@@ -837,5 +863,269 @@ export async function getNutritionAnalytics(
     top_by_calories: topByCalories,
     top_by_protein: topByProtein,
     daily,
+  };
+}
+
+export interface LabAnalyticsParams {
+  biomarker_ids?: string[];
+  names?: string[];
+  category?: string;
+  from?: string;
+  to?: string;
+  days?: number;
+  limit_per_biomarker?: number;
+}
+
+export interface LabHistoryPointDto {
+  id: string;
+  tested_at: string;
+  test_date: string;
+  value: number;
+  unit: string;
+  reference_min: number | null;
+  reference_max: number | null;
+  status: LabStatus;
+  laboratory: string | null;
+  raw_name: string;
+  notes: string | null;
+}
+
+export interface LabBiomarkerStatsDto {
+  unit: string | null;
+  min_value: number | null;
+  max_value: number | null;
+  avg_value: number | null;
+  first_value: number | null;
+  latest_value: number | null;
+  delta_from_first: number | null;
+  delta_from_previous: number | null;
+  pct_change_from_first: number | null;
+  pct_change_from_previous: number | null;
+}
+
+export interface LabBiomarkerAnalyticsDto {
+  biomarker_id: string;
+  canonical_name: string;
+  aliases: string[];
+  category: string | null;
+  default_unit: string;
+  units_used: string[];
+  unit_consistent: boolean;
+  results_count: number;
+  latest: LabHistoryPointDto | null;
+  stats: LabBiomarkerStatsDto;
+  history: LabHistoryPointDto[];
+}
+
+export interface LabAnalyticsResult {
+  from: string | null;
+  to: string | null;
+  biomarkers_count: number;
+  total_results: number;
+  biomarkers: LabBiomarkerAnalyticsDto[];
+}
+
+function toHistoryPoint(row: LabResultDto): LabHistoryPointDto {
+  return {
+    id: row.id,
+    tested_at: row.tested_at,
+    test_date: row.test_date,
+    value: row.value,
+    unit: row.unit,
+    reference_min: row.reference_min,
+    reference_max: row.reference_max,
+    status: row.status,
+    laboratory: row.laboratory,
+    raw_name: row.raw_name,
+    notes: row.notes,
+  };
+}
+
+export async function getLabAnalytics(
+  db: DbClient,
+  userId: string,
+  params: LabAnalyticsParams = {},
+): Promise<LabAnalyticsResult> {
+  const tz = await getUserTimezone(db, userId);
+
+  let fromFilter: string | undefined = params.from;
+  let toFilter: string | undefined = params.to;
+  if (params.days !== undefined) {
+    const resolved = resolveDateRange(
+      { from: params.from, to: params.to, days: params.days },
+      tz,
+      params.days,
+    );
+    fromFilter = resolved.from;
+    toFilter = resolved.to;
+  }
+
+  const [catalog, results] = await Promise.all([
+    getLabCatalog(db, userId, { include_empty: true }),
+    listLabResults(db, userId, { from: fromFilter, to: toFilter }),
+  ]);
+
+  const resultsByBiomarker = new Map<string, LabResultDto[]>();
+  for (const r of results) {
+    const arr = resultsByBiomarker.get(r.biomarker_id) ?? [];
+    arr.push(r);
+    resultsByBiomarker.set(r.biomarker_id, arr);
+  }
+
+  const requestedIds = new Set(
+    (params.biomarker_ids ?? []).map((id) => id.trim()).filter(Boolean),
+  );
+  const requestedNames = (params.names ?? [])
+    .map((n) => normalizeLabName(n))
+    .filter(Boolean);
+  const hasExplicitSelection = requestedIds.size > 0 || requestedNames.length > 0;
+  const normCategory = params.category?.trim()
+    ? normalizeLabName(params.category)
+    : null;
+
+  let selectedBiomarkers = catalog;
+
+  if (hasExplicitSelection) {
+    const matchedIds = new Set<string>();
+
+    for (const b of catalog) {
+      if (requestedIds.has(b.biomarker_id)) {
+        matchedIds.add(b.biomarker_id);
+      }
+    }
+
+    for (const qName of requestedNames) {
+      const exactMatches = catalog.filter(
+        (b) =>
+          normalizeLabName(b.canonical_name) === qName ||
+          b.aliases.some((a) => normalizeLabName(a) === qName),
+      );
+      if (exactMatches.length > 0) {
+        for (const b of exactMatches) matchedIds.add(b.biomarker_id);
+      } else {
+        for (const b of catalog) {
+          if (
+            normalizeLabName(b.canonical_name).includes(qName) ||
+            b.aliases.some((a) => normalizeLabName(a).includes(qName))
+          ) {
+            matchedIds.add(b.biomarker_id);
+          }
+        }
+      }
+    }
+
+    selectedBiomarkers = catalog.filter((b) => matchedIds.has(b.biomarker_id));
+  }
+
+  if (normCategory !== null) {
+    selectedBiomarkers = selectedBiomarkers.filter(
+      (b) => b.category !== null && normalizeLabName(b.category) === normCategory,
+    );
+  }
+
+  if (!hasExplicitSelection && normCategory === null) {
+    selectedBiomarkers = selectedBiomarkers.filter(
+      (b) => (resultsByBiomarker.get(b.biomarker_id)?.length ?? 0) > 0,
+    );
+  }
+
+  const limitPer =
+    params.limit_per_biomarker !== undefined
+      ? Math.min(Math.max(Math.floor(params.limit_per_biomarker), 1), 200)
+      : undefined;
+
+  let totalResults = 0;
+  let earliestDate: string | null = null;
+  let latestDate: string | null = null;
+
+  const biomarkers: LabBiomarkerAnalyticsDto[] = selectedBiomarkers.map((b) => {
+    const fullRows = resultsByBiomarker.get(b.biomarker_id) ?? [];
+    const slicedRows =
+      limitPer !== undefined && fullRows.length > limitPer
+        ? fullRows.slice(fullRows.length - limitPer)
+        : fullRows;
+
+    const history = slicedRows.map(toHistoryPoint);
+    totalResults += history.length;
+
+    for (const h of history) {
+      if (earliestDate === null || h.test_date < earliestDate) earliestDate = h.test_date;
+      if (latestDate === null || h.test_date > latestDate) latestDate = h.test_date;
+    }
+
+    const unitsSeen = new Set<string>();
+    const unitsUsed: string[] = [];
+    for (const h of history) {
+      const uNorm = normalizeUnit(h.unit);
+      if (!unitsSeen.has(uNorm)) {
+        unitsSeen.add(uNorm);
+        unitsUsed.push(h.unit.trim());
+      }
+    }
+
+    const unitConsistent = unitsUsed.length <= 1;
+    const latest = history.length > 0 ? history[history.length - 1]! : null;
+
+    let stats: LabBiomarkerStatsDto = {
+      unit: null,
+      min_value: null,
+      max_value: null,
+      avg_value: null,
+      first_value: null,
+      latest_value: null,
+      delta_from_first: null,
+      delta_from_previous: null,
+      pct_change_from_first: null,
+      pct_change_from_previous: null,
+    };
+
+    if (unitConsistent && history.length > 0) {
+      const values = history.map((h) => h.value);
+      const first = values[0]!;
+      const last = values[values.length - 1]!;
+      const prev = values.length >= 2 ? values[values.length - 2]! : null;
+      const mean = values.reduce((acc, v) => acc + v, 0) / values.length;
+
+      stats = {
+        unit: history[0]!.unit,
+        min_value: roundTo(Math.min(...values), 3),
+        max_value: roundTo(Math.max(...values), 3),
+        avg_value: roundTo(mean, 3),
+        first_value: roundTo(first, 3),
+        latest_value: roundTo(last, 3),
+        delta_from_first: values.length >= 2 ? roundTo(last - first, 3) : null,
+        delta_from_previous: prev !== null ? roundTo(last - prev, 3) : null,
+        pct_change_from_first:
+          values.length >= 2 && first !== 0
+            ? roundTo(((last - first) / Math.abs(first)) * 100, 1)
+            : null,
+        pct_change_from_previous:
+          prev !== null && prev !== 0
+            ? roundTo(((last - prev) / Math.abs(prev)) * 100, 1)
+            : null,
+      };
+    }
+
+    return {
+      biomarker_id: b.biomarker_id,
+      canonical_name: b.canonical_name,
+      aliases: b.aliases,
+      category: b.category,
+      default_unit: b.default_unit,
+      units_used: unitsUsed,
+      unit_consistent: unitConsistent,
+      results_count: history.length,
+      latest,
+      stats,
+      history,
+    };
+  });
+
+  return {
+    from: fromFilter ?? earliestDate,
+    to: toFilter ?? latestDate,
+    biomarkers_count: biomarkers.length,
+    total_results: totalResults,
+    biomarkers,
   };
 }

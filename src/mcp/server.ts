@@ -4,9 +4,11 @@ import { getHealthSummary } from '../services/analytics.service.js';
 import { getUserProfile } from '../services/auth.service.js';
 import { listBloodPressureRecords } from '../services/blood-pressure.service.js';
 import { listBodyMeasurements } from '../services/body.service.js';
+import { getLabCatalog } from '../services/labs.service.js';
 import { compactJson } from './format.js';
 import { registerAnalyticsTools } from './tools/analytics.tools.js';
 import { registerHealthTools } from './tools/health.tools.js';
+import { registerLabTools } from './tools/labs.tools.js';
 import { registerMealTools } from './tools/meals.tools.js';
 
 export function createHealthMcpServer(db: DbClient, userId: string): McpServer {
@@ -15,12 +17,13 @@ export function createHealthMcpServer(db: DbClient, userId: string): McpServer {
     version: '1.0.0',
   });
 
-  // Register all 11 tools
+  // Register all 15 tools
   registerMealTools(server, db, userId);
   registerHealthTools(server, db, userId);
+  registerLabTools(server, db, userId);
   registerAnalyticsTools(server, db, userId);
 
-  // Register all 3 resources
+  // Register all 4 resources
   server.resource(
     'summary-last-7-days',
     'health://summary/last-7-days',
@@ -102,6 +105,27 @@ export function createHealthMcpServer(db: DbClient, userId: string): McpServer {
             uri: uri.href,
             mimeType: 'application/json',
             text: JSON.stringify(compactJson(data)),
+          },
+        ],
+      };
+    },
+  );
+
+  server.resource(
+    'lab-catalog',
+    'health://lab-catalog',
+    {
+      description: 'Deduplicated catalog of recorded laboratory biomarkers with aliases, units, and latest values',
+      mimeType: 'application/json',
+    },
+    async (uri) => {
+      const biomarkers = await getLabCatalog(db, userId, { include_empty: true });
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'application/json',
+            text: JSON.stringify(compactJson({ count: biomarkers.length, biomarkers })),
           },
         ],
       };

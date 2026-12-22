@@ -6,6 +6,7 @@ Centralized AI-oriented backend service for collecting, storing, and analyzing p
 - **Sleep** (night sleep + daytime naps, stages, efficiency)
 - **Body Measurements** (weight, body fat %, height, bone mass, lean body mass, auto BMI)
 - **Blood Pressure** (systolic/diastolic mmHg, optional pulse bpm, notes)
+- **Lab Results & Biomarker Catalog** (timestamped lab test results with values, units, reference ranges, lab name, deduplicated per-user biomarker catalog with aliases & merge)
 
 Runs the **exact same TypeScript codebase** on both:
 - **Cloudflare Workers + Cloudflare D1**
@@ -169,6 +170,43 @@ curl -X POST http://localhost:8787/api/v1/blood-pressure \
   }'
 ```
 
+### Log Lab Results & Deduplicate via Catalog
+
+```bash
+# View existing biomarker catalog first
+curl http://localhost:8787/api/v1/lab-results/catalog \
+  -H "Authorization: Bearer <TOKEN>"
+
+# Log lab test results (auto-matches by normalized name/alias or explicit biomarker_id)
+curl -X POST http://localhost:8787/api/v1/lab-results \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "records": [
+      {
+        "name": "Тестостерон свободный",
+        "tested_at": "2026-12-10T08:30:00+07:00",
+        "timezone": "Asia/Krasnoyarsk",
+        "value": 18.4,
+        "unit": "пг/мл",
+        "reference_min": 5.0,
+        "reference_max": 25.0,
+        "category": "Гормоны",
+        "laboratory": "Invitro"
+      }
+    ]
+  }'
+
+# Merge duplicate catalog entries
+curl -X POST http://localhost:8787/api/v1/lab-results/catalog/merge \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "source_biomarker_id": "<DUPLICATE_ID>",
+    "target_biomarker_id": "<CANONICAL_ID>"
+  }'
+```
+
 ### Import Health Connect CSV
 
 ```bash
@@ -178,13 +216,14 @@ curl -X POST "http://localhost:8787/api/v1/import/csv?type=activity" \
   --data-binary @Activity.csv
 ```
 
-Supported `type` values: `nutrition`, `activity`, `sleep`, `body_measurements`, `blood_pressure`.
+Supported `type` values: `nutrition`, `activity`, `sleep`, `body_measurements`, `blood_pressure`, `lab_results`.
 
 ### Analytics Endpoints
 
 - `GET /api/v1/analytics/summary?days=14&compare_previous_period=true`
 - `GET /api/v1/analytics/nutrition?days=7`
 - `GET /api/v1/analytics/daily-series?from=2026-11-10&to=2026-12-10`
+- `GET /api/v1/analytics/labs?names=ЛГ,Тестостерон%20свободный`
 
 ---
 
@@ -230,12 +269,14 @@ Authenticate with either a JWT access token or a long-lived `hh_live_...` API to
 ### Available MCP Tools
 - `log_meal`, `update_meal`, `delete_meal`, `get_meals`
 - `log_body_measurement`, `log_blood_pressure`, `log_sleep`, `log_activity`
-- `get_health_period`, `get_health_summary`, `get_nutrition_analytics`
+- `get_lab_catalog`, `log_lab_results`, `merge_lab_biomarkers`
+- `get_health_period`, `get_health_summary`, `get_nutrition_analytics`, `get_lab_analytics`
 
 ### Available MCP Resources
 - `health://summary/last-7-days`
 - `health://summary/last-30-days`
 - `health://profile`
+- `health://lab-catalog`
 
 ---
 

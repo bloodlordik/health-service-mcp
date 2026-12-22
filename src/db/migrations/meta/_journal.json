@@ -15,6 +15,13 @@
       "when": 1797925337109,
       "tag": "0001_eager_wither",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797926071900,
+      "tag": "0002_good_stark_industries",
+      "breakpoints": true
     }
   ]
 }

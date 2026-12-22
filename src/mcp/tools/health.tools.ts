@@ -12,6 +12,7 @@ import {
   logBloodPressureRecord,
 } from '../../services/blood-pressure.service.js';
 import { listBodyMeasurements, upsertBodyMeasurements } from '../../services/body.service.js';
+import { listLabResults } from '../../services/labs.service.js';
 import { listMeals } from '../../services/meals.service.js';
 import { listDailyNutrition } from '../../services/nutrition.service.js';
 import { listSleepSessions, upsertSleepSessions } from '../../services/sleep.service.js';
@@ -186,6 +187,7 @@ export function registerHealthTools(server: McpServer, db: DbClient, userId: str
             'sleep',
             'body',
             'blood_pressure',
+            'labs',
           ]),
         )
         .min(1)
@@ -231,6 +233,11 @@ export function registerHealthTools(server: McpServer, db: DbClient, userId: str
           const rows = await listBloodPressureRecords(db, userId, { from, to });
           rows.forEach((r) => daySet.add(r.measure_date));
           out['blood_pressure'] = rows;
+        }
+        if (categories.includes('labs')) {
+          const rows = await listLabResults(db, userId, { from, to });
+          rows.forEach((r) => daySet.add(r.test_date));
+          out['labs'] = rows;
         }
 
         out['days_with_data'] = daySet.size;

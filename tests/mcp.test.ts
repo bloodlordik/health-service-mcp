@@ -67,13 +67,17 @@ describe('Embedded MCP Server', () => {
         'delete_meal',
         'get_health_period',
         'get_health_summary',
+        'get_lab_analytics',
+        'get_lab_catalog',
         'get_meals',
         'get_nutrition_analytics',
         'log_activity',
         'log_blood_pressure',
         'log_body_measurement',
+        'log_lab_results',
         'log_meal',
         'log_sleep',
+        'merge_lab_biomarkers',
         'update_meal',
       ]);
 
@@ -212,6 +216,133 @@ describe('Embedded MCP Server', () => {
       expect(profile.latest_systolic_mmhg).toBe(119);
       expect(profile.latest_diastolic_mmhg).toBe(77);
       expect(profile.latest_pulse_bpm).toBe(66);
+
+      // tools/call -> log_lab_results (2 entries that we will then merge)
+      const labLogRes = await rpc(ctx.app, token, 'tools/call', {
+        name: 'log_lab_results',
+        arguments: {
+          records: [
+            {
+              name: 'Тестостерон свободный',
+              tested_at: '2026-11-10T08:00:00+07:00',
+              value: 16.4,
+              unit: 'пг/мл',
+              reference_min: 5.0,
+              reference_max: 25.0,
+              category: 'Гормоны',
+              laboratory: 'Invitro',
+            },
+            {
+              name: 'Free Testosterone',
+              tested_at: '2026-12-10T08:00:00+07:00',
+              value: 19.8,
+              unit: 'пг/мл',
+              reference_min: 5.0,
+              reference_max: 25.0,
+              category: 'Гормоны',
+              laboratory: 'KDL',
+            },
+          ],
+        },
+      });
+      expect(labLogRes.status).toBe(200);
+      const labLogJson = await labLogRes.json<{ result: { content: Array<{ text: string }> } }>();
+      const labLogData = JSON.parse(labLogJson.result.content[0]!.text) as {
+        status: string;
+        inserted: number;
+        records: Array<{ biomarker_id: string; canonical_name: string }>;
+      };
+      expect(labLogData.status).toBe('ok');
+      expect(labLogData.inserted).toBe(2);
+      const targetBioId = labLogData.records[0]!.biomarker_id;
+      const sourceBioId = labLogData.records[1]!.biomarker_id;
+
+      // tools/call -> get_lab_catalog
+      const catalogRes = await rpc(ctx.app, token, 'tools/call', {
+        name: 'get_lab_catalog',
+        arguments: {},
+      });
+      expect(catalogRes.status).toBe(200);
+      const catalogJson = await catalogRes.json<{ result: { content: Array<{ text: string }> } }>();
+      const catalogData = JSON.parse(catalogJson.result.content[0]!.text) as {
+        count: number;
+        biomarkers: Array<{ biomarker_id: string }>;
+      };
+      expect(catalogData.count).toBe(2);
+
+      // tools/call -> merge_lab_biomarkers
+      const mergeRes = await rpc(ctx.app, token, 'tools/call', {
+        name: 'merge_lab_biomarkers',
+        arguments: {
+          source_biomarker_id: sourceBioId,
+          target_biomarker_id: targetBioId,
+        },
+      });
+      expect(mergeRes.status).toBe(200);
+      const mergeJson = await mergeRes.json<{ result: { content: Array<{ text: string }> } }>();
+      const mergeData = JSON.parse(mergeJson.result.content[0]!.text) as {
+        status: string;
+        merged_results: number;
+        target: { results_count: number; aliases: string[] };
+      };
+      expect(mergeData.status).toBe('ok');
+      expect(mergeData.merged_results).toBe(1);
+      expect(mergeData.target.results_count).toBe(2);
+      expect(mergeData.target.aliases).toContain('Free Testosterone');
+
+      // tools/call -> get_lab_analytics
+      const labAnalyticsRes = await rpc(ctx.app, token, 'tools/call', {
+        name: 'get_lab_analytics',
+        arguments: { names: ['Free Testosterone'] },
+      });
+      expect(labAnalyticsRes.status).toBe(200);
+      const labAnalyticsJson = await labAnalyticsRes.json<{
+        result: { content: Array<{ text: string }> };
+      }>();
+      const labAnalyticsData = JSON.parse(labAnalyticsJson.result.content[0]!.text) as {
+        biomarkers_count: number;
+        total_results: number;
+        biomarkers: Array<{
+          biomarker_id: string;
+          stats: { delta_from_first: number };
+        }>;
+      };
+      expect(labAnalyticsData.biomarkers_count).toBe(1);
+      expect(labAnalyticsData.total_results).toBe(2);
+      expect(labAnalyticsData.biomarkers[0]?.biomarker_id).toBe(targetBioId);
+      expect(labAnalyticsData.biomarkers[0]?.stats.delta_from_first).toBe(3.4);
+
+      // tools/call -> get_health_period (labs)
+      const periodLabsRes = await rpc(ctx.app, token, 'tools/call', {
+        name: 'get_health_period',
+        arguments: {
+          from: '2026-12-10',
+          to: '2026-12-10',
+          categories: ['labs'],
+        },
+      });
+      expect(periodLabsRes.status).toBe(200);
+      const periodLabsJson = await periodLabsRes.json<{
+        result: { content: Array<{ text: string }> };
+      }>();
+      const periodLabsData = JSON.parse(periodLabsJson.result.content[0]!.text) as {
+        labs: Array<{ biomarker_id: string; value: number }>;
+      };
+      expect(periodLabsData.labs).toHaveLength(1);
+      expect(periodLabsData.labs[0]?.value).toBe(19.8);
+
+      // resources/read -> health://lab-catalog
+      const labCatRes = await rpc(ctx.app, token, 'resources/read', {
+        uri: 'health://lab-catalog',
+      });
+      expect(labCatRes.status).toBe(200);
+      const labCatJson = await labCatRes.json<{ result: { contents: Array<{ text: string }> } }>();
+      const labCatData = JSON.parse(labCatJson.result.contents[0]!.text) as {
+        count: number;
+        biomarkers: Array<{ canonical_name: string }>;
+      };
+      expect(labCatData.count).toBe(1);
+      expect(labCatData.biomarkers[0]?.canonical_name).toBe('Тестостерон свободный');
     } finally {
       ctx.close();
     }

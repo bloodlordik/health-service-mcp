@@ -12,6 +12,7 @@
 - **Сон**: ночной сон (включая переход через полночь) и дневные сны (`sleep_sessions`) с фазами (`light`, `deep`, `rem`, `awake`) и расчётом эффективности.
 - **Замеры тела**: вес, процент жира, рост, костная и сухая мышечная масса с автоматическим расчётом BMI (`body_measurements`).
 - **Артериальное давление**: систолическое/диастолическое давление (мм рт. ст.), опциональный пульс (уд/мин) и заметки (`blood_pressure_records`).
+- **Лабораторные анализы**: персональный каталог биомаркеров с дедупликацией синонимов между лабораториями (`lab_biomarkers`) и индивидуальные результаты с датой/временем, значением, единицами измерения и референсами (`lab_results`).
 
 ### Ключевые сценарии
 1. **Фоновая синхронизация** с мобильных приложений / Health Connect через REST API (`/api/v1/sync/batch`, `/api/v1/import/csv`, доменные upsert-эндпоинты).
@@ -52,7 +53,7 @@ health-service-mcp/
       time.ts                # Чистые Web Standards (Intl.DateTimeFormat) утилиты для дат, IANA-таймзон, периодов и детекции naps
       types.ts               # AppBindings, AppVariables, AuthScope, RuntimeName
     db/
-      schema.ts              # Единая Drizzle SQLite-схема (11 таблиц, FK onDelete: 'cascade', индексы)
+      schema.ts              # Единая Drizzle SQLite-схема (13 таблиц, FK onDelete: 'cascade', индексы)
       client.ts              # Общий async-тип DbClient и checkDbHealth()
       adapters/
         d1.ts                # Адаптер Cloudflare D1
@@ -70,8 +71,9 @@ health-service-mcp/
       sleep.service.ts       # Upsert/выборка sleep_sessions, авторасчёт total_sleep_min, in_bed_min, efficiency_pct, is_nap
       body.service.ts        # Upsert/выборка body_measurements, авторасчёт BMI
       blood-pressure.service.ts # Upsert/CRUD/выборка blood_pressure_records (систолическое, диастолическое, пульс)
+      labs.service.ts        # Каталог биомаркеров (нормализация, алиасы, merge) и CRUD/upsert lab_results
       sync.service.ts        # Пакетный sync/batch и RFC 4180 парсеры Health Connect CSV
-      analytics.service.ts   # daily-series, summary (тренды, энергобаланс, compare_previous_period), nutrition analytics
+      analytics.service.ts   # daily-series, summary (тренды, энергобаланс, compare_previous_period), nutrition и lab analytics
     api/
       app.ts                 # Сборка OpenAPIHono, CORS, error handler, /health, /openapi.json, /docs, /api/v1/*, /mcp
       schemas.ts             # Общие Zod/OpenAPI схемы запросов и ответов (в т.ч. явные DTO-схемы)
@@ -82,16 +84,18 @@ health-service-mcp/
         sleep.routes.ts
         body.routes.ts
         blood-pressure.routes.ts
+        labs.routes.ts
         sync.routes.ts
         analytics.routes.ts
     mcp/
-      server.ts              # Регистрация 11 MCP tools и 3 MCP resources
+      server.ts              # Регистрация 15 MCP tools и 4 MCP resources
       handler.ts             # Hono-обработчик /mcp (stateless WebStandardStreamableHTTPServerTransport)
       format.ts              # compactJson() (удаление null/undefined для экономии контекста LLM), mcpJsonResponse/mcpErrorResponse
       tools/
         meals.tools.ts       # log_meal, update_meal, delete_meal, get_meals
         health.tools.ts      # log_body_measurement, log_blood_pressure, log_sleep, log_activity, get_health_period
-        analytics.tools.ts   # get_health_summary, get_nutrition_analytics
+        labs.tools.ts        # get_lab_catalog, log_lab_results, merge_lab_biomarkers
+        analytics.tools.ts   # get_health_summary, get_nutrition_analytics, get_lab_analytics
     entry/
       worker.ts              # Entrypoint Cloudflare Workers (инъекция D1, env и runtime='cloudflare-workers')
       docker.ts              # Entrypoint Docker (авто-миграции, @hono/node-server, graceful shutdown, runtime='docker')
@@ -103,6 +107,7 @@ health-service-mcp/
     sync-dedup.test.ts
     analytics.test.ts
     blood-pressure.test.ts
+    labs.test.ts
     mcp.test.ts
   drizzle.config.ts
   wrangler.toml

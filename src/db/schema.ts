@@ -340,3 +340,69 @@ export const bloodPressureRecords = sqliteTable(
     index('idx_blood_pressure_user_date').on(table.userId, table.measureDate),
   ],
 );
+
+// ---------------------------------------------------------------------------
+// 5.7 Lab Results & Biomarker Catalog
+// ---------------------------------------------------------------------------
+
+export const labBiomarkers = sqliteTable(
+  'lab_biomarkers',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    canonicalName: text('canonical_name').notNull(),
+    normalizedName: text('normalized_name').notNull(),
+    aliasesJson: text('aliases_json').notNull().default('[]'),
+    defaultUnit: text('default_unit').notNull(),
+    category: text('category'),
+    notes: text('notes'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_lab_biomarkers_user_norm_name').on(table.userId, table.normalizedName),
+    index('idx_lab_biomarkers_user_category').on(table.userId, table.category),
+  ],
+);
+
+export const labResults = sqliteTable(
+  'lab_results',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    biomarkerId: text('biomarker_id')
+      .notNull()
+      .references(() => labBiomarkers.id, { onDelete: 'cascade' }),
+    rawName: text('raw_name').notNull(),
+    testedAt: text('tested_at').notNull(),
+    testDate: text('test_date').notNull(),
+    timezone: text('timezone').notNull(),
+    value: real('value').notNull(),
+    unit: text('unit').notNull(),
+    referenceMin: real('reference_min'),
+    referenceMax: real('reference_max'),
+    laboratory: text('laboratory'),
+    notes: text('notes'),
+    source: text('source').notNull().default('manual'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_lab_results_user_biomarker_source_tested').on(
+      table.userId,
+      table.biomarkerId,
+      table.source,
+      table.testedAt,
+    ),
+    index('idx_lab_results_user_date').on(table.userId, table.testDate),
+    index('idx_lab_results_user_biomarker_tested').on(
+      table.userId,
+      table.biomarkerId,
+      table.testedAt,
+    ),
+  ],
+);
