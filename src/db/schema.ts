@@ -308,3 +308,35 @@ export const bodyMeasurements = sqliteTable(
     index('idx_body_measurements_user_date').on(table.userId, table.measureDate),
   ],
 );
+
+// ---------------------------------------------------------------------------
+// 5.6 Blood Pressure
+// ---------------------------------------------------------------------------
+
+export const bloodPressureRecords = sqliteTable(
+  'blood_pressure_records',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    measuredAt: text('measured_at').notNull(),
+    measureDate: text('measure_date').notNull(),
+    source: text('source').notNull().default('manual'),
+    timezone: text('timezone').notNull(),
+    systolicMmhg: integer('systolic_mmhg').notNull(),
+    diastolicMmhg: integer('diastolic_mmhg').notNull(),
+    pulseBpm: integer('pulse_bpm'),
+    notes: text('notes'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_blood_pressure_user_source_measured').on(
+      table.userId,
+      table.source,
+      table.measuredAt,
+    ),
+    index('idx_blood_pressure_user_date').on(table.userId, table.measureDate),
+  ],
+);

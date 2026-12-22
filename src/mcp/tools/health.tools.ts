@@ -7,6 +7,10 @@ import {
   upsertDailyActivity,
   upsertWorkouts,
 } from '../../services/activity.service.js';
+import {
+  listBloodPressureRecords,
+  logBloodPressureRecord,
+} from '../../services/blood-pressure.service.js';
 import { listBodyMeasurements, upsertBodyMeasurements } from '../../services/body.service.js';
 import { listMeals } from '../../services/meals.service.js';
 import { listDailyNutrition } from '../../services/nutrition.service.js';
@@ -128,13 +132,62 @@ export function registerHealthTools(server: McpServer, db: DbClient, userId: str
   );
 
   server.tool(
+    'log_blood_pressure',
+    'Record a blood pressure measurement (systolic, diastolic in mmHg, and optional pulse in bpm).',
+    {
+      measured_at: z.string().optional().describe('ISO 8601 timestamp (defaults to now)'),
+      measure_date: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional()
+        .describe('Local date YYYY-MM-DD (derived from measured_at and timezone if omitted)'),
+      systolic_mmhg: z.number().int().min(40).max(300).describe('Systolic blood pressure in mmHg'),
+      diastolic_mmhg: z.number().int().min(20).max(200).describe('Diastolic blood pressure in mmHg'),
+      pulse_bpm: z
+        .number()
+        .int()
+        .min(20)
+        .max(300)
+        .optional()
+        .describe('Heart rate / pulse in beats per minute (bpm)'),
+      notes: z
+        .string()
+        .max(1000)
+        .optional()
+        .describe('Optional notes (e.g. arm used, posture, context)'),
+      timezone: z.string().optional().describe('IANA timezone (defaults to user timezone)'),
+    },
+    async (args) => {
+      try {
+        const result = await logBloodPressureRecord(db, userId, {
+          ...args,
+          source: 'mcp_ai',
+        });
+        return mcpJsonResponse({ status: 'ok', ...result });
+      } catch (err) {
+        return mcpErrorResponse(err);
+      }
+    },
+  );
+
+  server.tool(
     'get_health_period',
     'Retrieve normalized health data for selected categories across a date range.',
     {
       from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('Start date YYYY-MM-DD'),
       to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('End date YYYY-MM-DD'),
       categories: z
-        .array(z.enum(['nutrition', 'meals', 'activity', 'workouts', 'sleep', 'body']))
+        .array(
+          z.enum([
+            'nutrition',
+            'meals',
+            'activity',
+            'workouts',
+            'sleep',
+            'body',
+            'blood_pressure',
+          ]),
+        )
         .min(1)
         .describe('Categories to include'),
       deduplicate: z.boolean().optional().default(true),
@@ -173,6 +226,11 @@ export function registerHealthTools(server: McpServer, db: DbClient, userId: str
           const rows = await listBodyMeasurements(db, userId, { from, to });
           rows.forEach((r) => daySet.add(r.measure_date));
           out['body'] = rows;
+        }
+        if (categories.includes('blood_pressure')) {
+          const rows = await listBloodPressureRecords(db, userId, { from, to });
+          rows.forEach((r) => daySet.add(r.measure_date));
+          out['blood_pressure'] = rows;
         }
 
         out['days_with_data'] = daySet.size;

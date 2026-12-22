@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { DbClient } from '../db/client.js';
 import { getHealthSummary } from '../services/analytics.service.js';
 import { getUserProfile } from '../services/auth.service.js';
+import { listBloodPressureRecords } from '../services/blood-pressure.service.js';
 import { listBodyMeasurements } from '../services/body.service.js';
 import { compactJson } from './format.js';
 import { registerAnalyticsTools } from './tools/analytics.tools.js';
@@ -14,7 +15,7 @@ export function createHealthMcpServer(db: DbClient, userId: string): McpServer {
     version: '1.0.0',
   });
 
-  // Register all 10 tools
+  // Register all 11 tools
   registerMealTools(server, db, userId);
   registerHealthTools(server, db, userId);
   registerAnalyticsTools(server, db, userId);
@@ -66,17 +67,19 @@ export function createHealthMcpServer(db: DbClient, userId: string): McpServer {
     'profile',
     'health://profile',
     {
-      description: 'User timezone and latest recorded weight/height/body fat',
+      description: 'User timezone and latest recorded weight/height/body fat and blood pressure',
       mimeType: 'application/json',
     },
     async (uri) => {
-      const [profile, measurements] = await Promise.all([
+      const [profile, measurements, bpRecords] = await Promise.all([
         getUserProfile(db, userId),
         listBodyMeasurements(db, userId),
+        listBloodPressureRecords(db, userId),
       ]);
       const latestWeight = [...measurements].reverse().find((m) => m.weight_kg !== null);
       const latestHeight = [...measurements].reverse().find((m) => m.height_m !== null);
       const latestFat = [...measurements].reverse().find((m) => m.body_fat_pct !== null);
+      const latestBp = bpRecords[bpRecords.length - 1];
 
       const data = {
         user_id: profile.id,
@@ -87,6 +90,10 @@ export function createHealthMcpServer(db: DbClient, userId: string): McpServer {
         latest_height_m: latestHeight?.height_m ?? null,
         latest_body_fat_pct: latestFat?.body_fat_pct ?? null,
         latest_bmi: latestWeight?.bmi ?? null,
+        latest_systolic_mmhg: latestBp?.systolic_mmhg ?? null,
+        latest_diastolic_mmhg: latestBp?.diastolic_mmhg ?? null,
+        latest_pulse_bpm: latestBp?.pulse_bpm ?? null,
+        latest_blood_pressure_at: latestBp?.measured_at ?? null,
       };
 
       return {

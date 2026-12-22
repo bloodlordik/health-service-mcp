@@ -9,6 +9,7 @@ import { mcpHandler } from '../mcp/handler.js';
 import { createActivityRoutes } from './routes/activity.routes.js';
 import { createAnalyticsRoutes } from './routes/analytics.routes.js';
 import { createAuthRoutes } from './routes/auth.routes.js';
+import { createBloodPressureRoutes } from './routes/blood-pressure.routes.js';
 import { createBodyRoutes } from './routes/body.routes.js';
 import { createMealsRoutes } from './routes/meals.routes.js';
 import { createSleepRoutes } from './routes/sleep.routes.js';
@@ -100,6 +101,7 @@ export function createApp(): OpenAPIHono<AppBindings> {
   v1.route('/', createActivityRoutes());
   v1.route('/sleep', createSleepRoutes());
   v1.route('/body-measurements', createBodyRoutes());
+  v1.route('/blood-pressure', createBloodPressureRoutes());
   v1.route('/', createSyncRoutes());
   v1.route('/analytics', createAnalyticsRoutes());
   app.route('/api/v1', v1);
@@ -114,7 +116,7 @@ export function createApp(): OpenAPIHono<AppBindings> {
       title: 'Health Hub API & MCP Server',
       version: '1.0.0',
       description:
-        'AI-oriented personal health backend for nutrition, activity, sleep, and body measurements. Includes REST API v1 and Streamable HTTP MCP server at /mcp.',
+        'AI-oriented personal health backend for nutrition, activity, sleep, body measurements, and blood pressure. Includes REST API v1 and Streamable HTTP MCP server at /mcp.',
     },
     servers: [{ url: '/', description: 'Current server' }],
   });

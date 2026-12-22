@@ -7,6 +7,7 @@ import {
 import type { DbClient } from '../db/client.js';
 import { getUserTimezone } from './auth.service.js';
 import { listDailyActivity, listWorkouts } from './activity.service.js';
+import { listBloodPressureRecords } from './blood-pressure.service.js';
 import { listBodyMeasurements } from './body.service.js';
 import { listMeals, type MealType } from './meals.service.js';
 import { listDailyNutrition } from './nutrition.service.js';
@@ -37,6 +38,10 @@ export interface DailySeriesPoint {
   nap_min: number;
   weight_kg: number | null;
   body_fat_pct: number | null;
+  systolic_avg_mmhg: number | null;
+  diastolic_avg_mmhg: number | null;
+  pulse_avg_bpm: number | null;
+  blood_pressure_readings_count: number;
   energy_balance_kcal: number | null;
 }
 
@@ -84,15 +89,23 @@ export async function getDailySeries(
   const { from, to } = resolveDateRange(params, tz, 14);
   const dates = enumerateDates(from, to);
 
-  const [mealsRows, nutritionSyncRows, activityRows, workoutRows, sleepRows, bodyRows] =
-    await Promise.all([
-      listMeals(db, userId, { from, to, limit: 500 }),
-      listDailyNutrition(db, userId, { from, to }),
-      listDailyActivity(db, userId, { from, to, deduplicate: true }),
-      listWorkouts(db, userId, { from, to }),
-      listSleepSessions(db, userId, { from, to, include_naps: true }),
-      listBodyMeasurements(db, userId, { from, to }),
-    ]);
+  const [
+    mealsRows,
+    nutritionSyncRows,
+    activityRows,
+    workoutRows,
+    sleepRows,
+    bodyRows,
+    bpRows,
+  ] = await Promise.all([
+    listMeals(db, userId, { from, to, limit: 500 }),
+    listDailyNutrition(db, userId, { from, to }),
+    listDailyActivity(db, userId, { from, to, deduplicate: true }),
+    listWorkouts(db, userId, { from, to }),
+    listSleepSessions(db, userId, { from, to, include_naps: true }),
+    listBodyMeasurements(db, userId, { from, to }),
+    listBloodPressureRecords(db, userId, { from, to }),
+  ]);
 
   // Aggregate detailed meals by date
   const mealsByDate = new Map<
@@ -190,6 +203,25 @@ export async function getDailySeries(
     bodyByDate.set(b.measure_date, b);
   }
 
+  // Group blood pressure readings by date
+  const bpByDate = new Map<
+    string,
+    { systolic: number[]; diastolic: number[]; pulse: number[]; count: number }
+  >();
+  for (const r of bpRows) {
+    const cur = bpByDate.get(r.measure_date) ?? {
+      systolic: [],
+      diastolic: [],
+      pulse: [],
+      count: 0,
+    };
+    cur.systolic.push(r.systolic_mmhg);
+    cur.diastolic.push(r.diastolic_mmhg);
+    if (r.pulse_bpm !== null) cur.pulse.push(r.pulse_bpm);
+    cur.count += 1;
+    bpByDate.set(r.measure_date, cur);
+  }
+
   const series: DailySeriesPoint[] = dates.map((date) => {
     const mealAgg = mealsByDate.get(date);
     const syncAgg = syncNutrByDate.get(date);
@@ -197,6 +229,7 @@ export async function getDailySeries(
     const wAgg = workoutsByDate.get(date);
     const slp = sleepByDate.get(date);
     const body = bodyByDate.get(date);
+    const bp = bpByDate.get(date);
 
     let nutritionSource: 'meals' | 'daily_sync' | null = null;
     let caloriesIn: number | null = null;
@@ -259,6 +292,10 @@ export async function getDailySeries(
       nap_min: slp?.napMin ?? 0,
       weight_kg: body?.weight_kg ?? null,
       body_fat_pct: body?.body_fat_pct ?? null,
+      systolic_avg_mmhg: bp ? avg(bp.systolic) : null,
+      diastolic_avg_mmhg: bp ? avg(bp.diastolic) : null,
+      pulse_avg_bpm: bp ? avg(bp.pulse) : null,
+      blood_pressure_readings_count: bp?.count ?? 0,
       energy_balance_kcal: energyBalance,
     };
   });
@@ -304,6 +341,16 @@ function summarizeSeriesSlice(series: DailySeriesPoint[]) {
     .filter((d) => d.body_fat_pct !== null)
     .map((d) => ({ date: d.date, value: d.body_fat_pct! }));
 
+  const systolic = series
+    .map((d) => d.systolic_avg_mmhg)
+    .filter((v): v is number => v !== null);
+  const diastolic = series
+    .map((d) => d.diastolic_avg_mmhg)
+    .filter((v): v is number => v !== null);
+  const pulse = series
+    .map((d) => d.pulse_avg_bpm)
+    .filter((v): v is number => v !== null);
+
   const avgProtein = avg(protein);
   const avgFat = avg(fat);
   const avgCarbs = avg(carbs);
@@ -315,6 +362,9 @@ function summarizeSeriesSlice(series: DailySeriesPoint[]) {
     activity: series.filter((d) => d.steps === null).map((d) => d.date),
     sleep: series.filter((d) => d.sleep_total_min === null).map((d) => d.date),
     body: series.filter((d) => d.weight_kg === null).map((d) => d.date),
+    blood_pressure: series
+      .filter((d) => d.systolic_avg_mmhg === null)
+      .map((d) => d.date),
   };
 
   return {
@@ -323,6 +373,7 @@ function summarizeSeriesSlice(series: DailySeriesPoint[]) {
       activity: steps.length,
       sleep: sleepTotal.length,
       body: weightPoints.length,
+      blood_pressure: systolic.length,
     },
     nutrition: {
       avg_calories_kcal: avg(calsIn),
@@ -391,6 +442,18 @@ function summarizeSeriesSlice(series: DailySeriesPoint[]) {
           ? roundTo(fatPoints[fatPoints.length - 1]!.value - fatPoints[0]!.value, 2)
           : null,
     },
+    blood_pressure: {
+      total_readings: series.reduce((acc, d) => acc + d.blood_pressure_readings_count, 0),
+      avg_systolic_mmhg: avg(systolic),
+      min_systolic_mmhg: minVal(systolic),
+      max_systolic_mmhg: maxVal(systolic),
+      avg_diastolic_mmhg: avg(diastolic),
+      min_diastolic_mmhg: minVal(diastolic),
+      max_diastolic_mmhg: maxVal(diastolic),
+      avg_pulse_bpm: avg(pulse),
+      min_pulse_bpm: minVal(pulse),
+      max_pulse_bpm: maxVal(pulse),
+    },
     missing_data_days: missingDataDays,
   };
 }
@@ -432,6 +495,18 @@ export async function getHealthSummary(
             secondHalf.body.avg_weight_kg,
             firstHalf.body.avg_weight_kg,
           ),
+          systolic_mmhg_delta: deltaNullable(
+            secondHalf.blood_pressure.avg_systolic_mmhg,
+            firstHalf.blood_pressure.avg_systolic_mmhg,
+          ),
+          diastolic_mmhg_delta: deltaNullable(
+            secondHalf.blood_pressure.avg_diastolic_mmhg,
+            firstHalf.blood_pressure.avg_diastolic_mmhg,
+          ),
+          pulse_bpm_delta: deltaNullable(
+            secondHalf.blood_pressure.avg_pulse_bpm,
+            firstHalf.blood_pressure.avg_pulse_bpm,
+          ),
         }
       : null;
 
@@ -446,6 +521,9 @@ export async function getHealthSummary(
           avg_sleep_min: number | null;
           avg_weight_kg: number | null;
           avg_energy_balance_kcal: number | null;
+          avg_systolic_mmhg: number | null;
+          avg_diastolic_mmhg: number | null;
+          avg_pulse_bpm: number | null;
         };
       }
     | undefined;
@@ -478,6 +556,18 @@ export async function getHealthSummary(
         avg_energy_balance_kcal: deltaNullable(
           current.energy_balance.avg_daily_kcal,
           prevSummary.energy_balance.avg_daily_kcal,
+        ),
+        avg_systolic_mmhg: deltaNullable(
+          current.blood_pressure.avg_systolic_mmhg,
+          prevSummary.blood_pressure.avg_systolic_mmhg,
+        ),
+        avg_diastolic_mmhg: deltaNullable(
+          current.blood_pressure.avg_diastolic_mmhg,
+          prevSummary.blood_pressure.avg_diastolic_mmhg,
+        ),
+        avg_pulse_bpm: deltaNullable(
+          current.blood_pressure.avg_pulse_bpm,
+          prevSummary.blood_pressure.avg_pulse_bpm,
         ),
       },
     };

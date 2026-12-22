@@ -70,6 +70,7 @@ describe('Embedded MCP Server', () => {
         'get_meals',
         'get_nutrition_analytics',
         'log_activity',
+        'log_blood_pressure',
         'log_body_measurement',
         'log_meal',
         'log_sleep',
@@ -122,6 +123,47 @@ describe('Embedded MCP Server', () => {
       const gmData = JSON.parse(gmJson.result.content[0]!.text) as { count: number };
       expect(gmData.count).toBe(1);
 
+      // tools/call -> log_blood_pressure
+      const bpLogRes = await rpc(ctx.app, token, 'tools/call', {
+        name: 'log_blood_pressure',
+        arguments: {
+          measured_at: '2026-12-10T09:00:00+07:00',
+          systolic_mmhg: 119,
+          diastolic_mmhg: 77,
+          pulse_bpm: 66,
+          notes: 'Resting morning measurement',
+        },
+      });
+      expect(bpLogRes.status).toBe(200);
+      const bpLogJson = await bpLogRes.json<{ result: { content: Array<{ text: string }> } }>();
+      const bpLogData = JSON.parse(bpLogJson.result.content[0]!.text) as {
+        status: string;
+        action: string;
+        record: { systolic_mmhg: number; diastolic_mmhg: number; pulse_bpm: number };
+      };
+      expect(bpLogData.status).toBe('ok');
+      expect(bpLogData.action).toBe('inserted');
+      expect(bpLogData.record.systolic_mmhg).toBe(119);
+      expect(bpLogData.record.diastolic_mmhg).toBe(77);
+      expect(bpLogData.record.pulse_bpm).toBe(66);
+
+      // tools/call -> get_health_period (blood_pressure)
+      const periodRes = await rpc(ctx.app, token, 'tools/call', {
+        name: 'get_health_period',
+        arguments: {
+          from: '2026-12-10',
+          to: '2026-12-10',
+          categories: ['blood_pressure'],
+        },
+      });
+      expect(periodRes.status).toBe(200);
+      const periodJson = await periodRes.json<{ result: { content: Array<{ text: string }> } }>();
+      const periodData = JSON.parse(periodJson.result.content[0]!.text) as {
+        blood_pressure: Array<{ systolic_mmhg: number; diastolic_mmhg: number; pulse_bpm: number }>;
+      };
+      expect(periodData.blood_pressure).toHaveLength(1);
+      expect(periodData.blood_pressure[0]?.systolic_mmhg).toBe(119);
+
       // tools/call -> get_health_summary
       const sumRes = await rpc(ctx.app, token, 'tools/call', {
         name: 'get_health_summary',
@@ -131,8 +173,16 @@ describe('Embedded MCP Server', () => {
       const sumJson = await sumRes.json<{ result: { content: Array<{ text: string }> } }>();
       const sumData = JSON.parse(sumJson.result.content[0]!.text) as {
         nutrition: { avg_calories_kcal: number };
+        blood_pressure: {
+          avg_systolic_mmhg: number;
+          avg_diastolic_mmhg: number;
+          avg_pulse_bpm: number;
+        };
       };
       expect(sumData.nutrition.avg_calories_kcal).toBe(455);
+      expect(sumData.blood_pressure.avg_systolic_mmhg).toBe(119);
+      expect(sumData.blood_pressure.avg_diastolic_mmhg).toBe(77);
+      expect(sumData.blood_pressure.avg_pulse_bpm).toBe(66);
 
       // tools/call -> get_nutrition_analytics
       const nutRes = await rpc(ctx.app, token, 'tools/call', {
@@ -154,8 +204,14 @@ describe('Embedded MCP Server', () => {
       const profJson = await profRes.json<{ result: { contents: Array<{ text: string }> } }>();
       const profile = JSON.parse(profJson.result.contents[0]!.text) as {
         default_timezone: string;
+        latest_systolic_mmhg: number;
+        latest_diastolic_mmhg: number;
+        latest_pulse_bpm: number;
       };
       expect(profile.default_timezone).toBe('Asia/Krasnoyarsk');
+      expect(profile.latest_systolic_mmhg).toBe(119);
+      expect(profile.latest_diastolic_mmhg).toBe(77);
+      expect(profile.latest_pulse_bpm).toBe(66);
     } finally {
       ctx.close();
     }

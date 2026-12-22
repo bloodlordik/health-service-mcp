@@ -22,7 +22,7 @@ export function createSyncRoutes(): OpenAPIHono<AppBindings> {
     method: 'post',
     path: '/sync/batch',
     tags: ['Sync'],
-    summary: 'Idempotent batch sync across activity, workouts, sleep, body, nutrition, and meals',
+    summary: 'Idempotent batch sync across activity, workouts, sleep, body, blood pressure, nutrition, and meals',
     security: [{ BearerAuth: [] }],
     request: {
       body: {
@@ -98,7 +98,7 @@ export function createSyncRoutes(): OpenAPIHono<AppBindings> {
     const parsedType = CsvImportTypeSchema.safeParse(importType);
     if (!parsedType.success) {
       throw new BadRequestError(
-        'Missing or invalid CSV import type. Expected one of: nutrition, activity, sleep, body_measurements',
+        'Missing or invalid CSV import type. Expected one of: nutrition, activity, sleep, body_measurements, blood_pressure',
       );
     }
 

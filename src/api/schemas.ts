@@ -157,11 +157,49 @@ export const BodyMeasurementInputSchema = z.object({
   lean_body_mass_kg: z.number().positive().nullable().optional(),
 });
 
+export const BloodPressureInputSchema = z
+  .object({
+    measured_at: IsoTimestampSchema.optional(),
+    measure_date: DateStringSchema.optional(),
+    source: z.string().max(120).optional(),
+    timezone: z.string().max(64).optional(),
+    systolic_mmhg: z.number().int().min(40).max(300),
+    diastolic_mmhg: z.number().int().min(20).max(200),
+    pulse_bpm: z.number().int().min(20).max(300).nullable().optional(),
+    notes: z.string().max(1000).nullable().optional(),
+  })
+  .refine((v) => v.systolic_mmhg > v.diastolic_mmhg, {
+    message: 'systolic_mmhg must be greater than diastolic_mmhg',
+    path: ['systolic_mmhg'],
+  });
+
+export const UpdateBloodPressureSchema = z
+  .object({
+    measured_at: IsoTimestampSchema.optional(),
+    measure_date: DateStringSchema.optional(),
+    timezone: z.string().max(64).optional(),
+    systolic_mmhg: z.number().int().min(40).max(300).optional(),
+    diastolic_mmhg: z.number().int().min(20).max(200).optional(),
+    pulse_bpm: z.number().int().min(20).max(300).nullable().optional(),
+    notes: z.string().max(1000).nullable().optional(),
+  })
+  .refine(
+    (v) =>
+      v.systolic_mmhg === undefined ||
+      v.diastolic_mmhg === undefined ||
+      v.systolic_mmhg > v.diastolic_mmhg,
+    {
+      message: 'systolic_mmhg must be greater than diastolic_mmhg',
+      path: ['systolic_mmhg'],
+    },
+  );
+
 export const BatchSyncInputSchema = z.object({
   daily_activity: z.array(DailyActivityInputSchema).optional(),
   workouts: z.array(WorkoutInputSchema).optional(),
   sleep_sessions: z.array(SleepSessionInputSchema).optional(),
   body_measurements: z.array(BodyMeasurementInputSchema).optional(),
+  blood_pressure: z.array(BloodPressureInputSchema).optional(),
   daily_nutrition: z.array(DailyNutritionInputSchema).optional(),
   meals: z.array(CreateMealSchema).optional(),
 });
@@ -173,6 +211,7 @@ export const BatchSyncResultSchema = z.object({
     workouts: UpsertStatsSchema,
     sleep_sessions: UpsertStatsSchema,
     body_measurements: UpsertStatsSchema,
+    blood_pressure: UpsertStatsSchema,
     daily_nutrition: UpsertStatsSchema,
     meals: UpsertStatsSchema,
   }),
@@ -183,6 +222,7 @@ export const CsvImportTypeSchema = z.enum([
   'activity',
   'sleep',
   'body_measurements',
+  'blood_pressure',
 ]);
 
 export const MealItemDtoSchema = z.object({
@@ -304,6 +344,20 @@ export const BodyMeasurementDtoSchema = z.object({
   lean_body_mass_kg: z.number().nullable(),
   bmi: z.number().nullable(),
   created_at: z.string(),
+});
+
+export const BloodPressureDtoSchema = z.object({
+  id: z.string(),
+  measured_at: z.string(),
+  measure_date: z.string(),
+  source: z.string(),
+  timezone: z.string(),
+  systolic_mmhg: z.number().int(),
+  diastolic_mmhg: z.number().int(),
+  pulse_bpm: z.number().int().nullable(),
+  notes: z.string().nullable(),
+  created_at: z.string(),
+  updated_at: z.string(),
 });
 
 export function parseBoolQuery(value: string | undefined, defaultValue: boolean): boolean {

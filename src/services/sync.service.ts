@@ -14,6 +14,10 @@ import {
   type DailyActivityInput,
   type WorkoutInput,
 } from './activity.service.js';
+import {
+  upsertBloodPressureRecords,
+  type BloodPressureInput,
+} from './blood-pressure.service.js';
 import { upsertBodyMeasurements, type BodyMeasurementInput } from './body.service.js';
 import { upsertMealWithStats, type CreateMealInput } from './meals.service.js';
 import {
@@ -23,13 +27,19 @@ import {
 } from './nutrition.service.js';
 import { upsertSleepSessions, type SleepSessionInput } from './sleep.service.js';
 
-export type CsvImportType = 'nutrition' | 'activity' | 'sleep' | 'body_measurements';
+export type CsvImportType =
+  | 'nutrition'
+  | 'activity'
+  | 'sleep'
+  | 'body_measurements'
+  | 'blood_pressure';
 
 export interface BatchSyncInput {
   daily_activity?: DailyActivityInput[];
   workouts?: WorkoutInput[];
   sleep_sessions?: SleepSessionInput[];
   body_measurements?: BodyMeasurementInput[];
+  blood_pressure?: BloodPressureInput[];
   daily_nutrition?: DailyNutritionInput[];
   meals?: CreateMealInput[];
 }
@@ -41,6 +51,7 @@ export interface BatchSyncResult {
     workouts: UpsertStats;
     sleep_sessions: UpsertStats;
     body_measurements: UpsertStats;
+    blood_pressure: UpsertStats;
     daily_nutrition: UpsertStats;
     meals: UpsertStats;
   };
@@ -78,6 +89,9 @@ export async function runBatchSync(
       : emptyStats(),
     body_measurements: input.body_measurements?.length
       ? await upsertBodyMeasurements(db, userId, input.body_measurements)
+      : emptyStats(),
+    blood_pressure: input.blood_pressure?.length
+      ? await upsertBloodPressureRecords(db, userId, input.blood_pressure)
       : emptyStats(),
     daily_nutrition: input.daily_nutrition?.length
       ? await upsertDailyNutrition(db, userId, input.daily_nutrition)
@@ -334,6 +348,7 @@ export async function importNutritionCsv(
     workouts: emptyStats(),
     sleep_sessions: emptyStats(),
     body_measurements: emptyStats(),
+    blood_pressure: emptyStats(),
     daily_nutrition: nutritionStats,
     meals: emptyStats(),
   };
@@ -506,6 +521,7 @@ export async function importActivityCsv(
     workouts: workoutStats,
     sleep_sessions: emptyStats(),
     body_measurements: emptyStats(),
+    blood_pressure: emptyStats(),
     daily_nutrition: emptyStats(),
     meals: emptyStats(),
   };
@@ -584,6 +600,7 @@ export async function importSleepCsv(
     workouts: emptyStats(),
     sleep_sessions: sleepStats,
     body_measurements: emptyStats(),
+    blood_pressure: emptyStats(),
     daily_nutrition: emptyStats(),
     meals: emptyStats(),
   };
@@ -649,6 +666,92 @@ export async function importBodyMeasurementsCsv(
     workouts: emptyStats(),
     sleep_sessions: emptyStats(),
     body_measurements: bodyStats,
+    blood_pressure: emptyStats(),
+    daily_nutrition: emptyStats(),
+    meals: emptyStats(),
+  };
+
+  return {
+    totals: sumStats(Object.values(details)),
+    details,
+  };
+}
+
+export async function importBloodPressureCsv(
+  db: DbClient,
+  userId: string,
+  csvText: string,
+): Promise<BatchSyncResult> {
+  const defaultTz = await getUserTimezone(db, userId);
+  const { rows } = parseCsv(csvText);
+  const records: BloodPressureInput[] = [];
+  let skipped = 0;
+
+  for (const row of rows) {
+    const dtRaw = getCol(row, 'Date/Time', 'DateTime', 'Date', 'measured_at');
+    if (!dtRaw) {
+      skipped += 1;
+      continue;
+    }
+    const timezone = normalizeTimezone(
+      getCol(row, 'Time Zone', 'Timezone', 'timezone'),
+      defaultTz,
+    );
+    const source = getCol(row, 'Source', 'source', 'App') || 'health_connect';
+    const measuredAt = parseDateTimeToUtcIso(dtRaw, timezone);
+    if (!measuredAt) {
+      skipped += 1;
+      continue;
+    }
+
+    const sysRaw = parseNum(getCol(row, 'Systolic (mmHg)', 'Systolic', 'systolic_mmhg'));
+    const diaRaw = parseNum(getCol(row, 'Diastolic (mmHg)', 'Diastolic', 'diastolic_mmhg'));
+    const pulseRaw = parseNum(
+      getCol(row, 'Pulse (bpm)', 'Heart Rate (bpm)', 'Pulse', 'pulse_bpm'),
+    );
+    const notes = getCol(row, 'Notes', 'notes') ?? null;
+
+    if (sysRaw === null || diaRaw === null) {
+      skipped += 1;
+      continue;
+    }
+
+    const systolic = Math.round(sysRaw);
+    const diastolic = Math.round(diaRaw);
+    const pulse = pulseRaw !== null ? Math.round(pulseRaw) : null;
+
+    if (
+      systolic < 40 ||
+      systolic > 300 ||
+      diastolic < 20 ||
+      diastolic > 200 ||
+      systolic <= diastolic ||
+      (pulse !== null && (pulse < 20 || pulse > 300))
+    ) {
+      skipped += 1;
+      continue;
+    }
+
+    records.push({
+      measured_at: measuredAt,
+      source,
+      timezone,
+      systolic_mmhg: systolic,
+      diastolic_mmhg: diastolic,
+      pulse_bpm: pulse,
+      notes,
+    });
+  }
+
+  const bpStats = await upsertBloodPressureRecords(db, userId, records);
+  bpStats.skipped += skipped;
+
+  const details = {
+    daily_activity: emptyStats(),
+    workouts: emptyStats(),
+    sleep_sessions: emptyStats(),
+    body_measurements: emptyStats(),
+    blood_pressure: bpStats,
     daily_nutrition: emptyStats(),
     meals: emptyStats(),
   };
@@ -677,5 +780,7 @@ export async function importCsvByType(
       return importSleepCsv(db, userId, csvText);
     case 'body_measurements':
       return importBodyMeasurementsCsv(db, userId, csvText);
+    case 'blood_pressure':
+      return importBloodPressureCsv(db, userId, csvText);
   }
 }

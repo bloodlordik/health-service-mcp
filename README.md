@@ -5,6 +5,7 @@ Centralized AI-oriented backend service for collecting, storing, and analyzing p
 - **Activity & Workouts** (daily deduplicated steps/distance/calories + separate workout sessions)
 - **Sleep** (night sleep + daytime naps, stages, efficiency)
 - **Body Measurements** (weight, body fat %, height, bone mass, lean body mass, auto BMI)
+- **Blood Pressure** (systolic/diastolic mmHg, optional pulse bpm, notes)
 
 Runs the **exact same TypeScript codebase** on both:
 - **Cloudflare Workers + Cloudflare D1**
@@ -141,6 +142,29 @@ curl -X POST http://localhost:8787/api/v1/sync/batch \
     ],
     "body_measurements": [
       { "measured_at": "2026-12-10T07:30:00+07:00", "weight_kg": 78.4, "body_fat_pct": 16.8, "height_m": 1.80 }
+    ],
+    "blood_pressure": [
+      { "measured_at": "2026-12-10T08:00:00+07:00", "systolic_mmhg": 120, "diastolic_mmhg": 78, "pulse_bpm": 64 }
+    ]
+  }'
+```
+
+### Log Blood Pressure
+
+```bash
+curl -X POST http://localhost:8787/api/v1/blood-pressure \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "records": [
+      {
+        "measured_at": "2026-12-10T08:00:00+07:00",
+        "timezone": "Asia/Krasnoyarsk",
+        "systolic_mmhg": 120,
+        "diastolic_mmhg": 78,
+        "pulse_bpm": 64,
+        "notes": "Morning resting reading"
+      }
     ]
   }'
 ```
@@ -154,7 +178,7 @@ curl -X POST "http://localhost:8787/api/v1/import/csv?type=activity" \
   --data-binary @Activity.csv
 ```
 
-Supported `type` values: `nutrition`, `activity`, `sleep`, `body_measurements`.
+Supported `type` values: `nutrition`, `activity`, `sleep`, `body_measurements`, `blood_pressure`.
 
 ### Analytics Endpoints
 
@@ -205,7 +229,7 @@ Authenticate with either a JWT access token or a long-lived `hh_live_...` API to
 
 ### Available MCP Tools
 - `log_meal`, `update_meal`, `delete_meal`, `get_meals`
-- `log_body_measurement`, `log_sleep`, `log_activity`
+- `log_body_measurement`, `log_blood_pressure`, `log_sleep`, `log_activity`
 - `get_health_period`, `get_health_summary`, `get_nutrition_analytics`
 
 ### Available MCP Resources
