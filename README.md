@@ -69,6 +69,10 @@ npm run deploy:worker
 | `DATABASE_URL` | Docker | `file:./data/health.db` | SQLite/LibSQL URL (`file:/data/health.db` in Docker) |
 | `PORT` | Docker | `8787` | HTTP server listen port |
 | `CORS_ORIGINS` | No | `*` | Comma-separated allowed CORS origins |
+| `PUBLIC_BASE_URL` | OAuth | Request origin | Public HTTPS base URL without trailing `/` (for OAuth `issuer` and `/.well-known/*`) |
+| `OAUTH_CLIENT_ID` | OAuth | — | Static OAuth 2.1 Client ID for Gemini App MCP connector |
+| `OAUTH_CLIENT_SECRET` | OAuth | — | Static OAuth 2.1 Client Secret (keep secret in `.env` / `wrangler secret`) |
+| `OAUTH_ALLOWED_REDIRECT_PREFIXES` | No | — | Extra comma-separated allowed redirect URI prefixes (e.g. `http://localhost:`) |
 
 ---
 
@@ -297,6 +301,21 @@ Authenticate with either a JWT access token or a long-lived `hh_live_...` API to
   }
 }
 ```
+
+### Gemini App (OAuth 2.1 + PKCE)
+
+The server exposes a minimal OAuth 2.1 Authorization Server (static `Client ID` / `Client Secret`, PKCE `S256`, persistent non-rotating `refresh_token`, and RFC 9728 discovery metadata) at:
+- `GET /.well-known/oauth-protected-resource`
+- `GET /.well-known/oauth-authorization-server`
+- `GET /oauth/authorize` & `POST /oauth/authorize`
+- `POST /oauth/token` (`authorization_code`, `refresh_token`)
+- `POST /oauth/revoke`
+
+To connect in Gemini App:
+1. Set `PUBLIC_BASE_URL`, `OAUTH_CLIENT_ID`, and `OAUTH_CLIENT_SECRET` (for Workers, run `wrangler secret put OAUTH_CLIENT_SECRET`).
+2. Verify `https://<your-domain>/.well-known/oauth-authorization-server` returns HTTP `200` JSON.
+3. Open **Connected Apps → + Custom** (`https://gemini.google.com/customize/connectors`) and enter `https://<your-domain>/mcp`.
+4. Expand **Additional settings**, enter `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET`, click **Next**, and sign in with your Health Hub email and password.
 
 ### Available MCP Tools
 - `log_meal`, `update_meal`, `delete_meal`, `get_meals`

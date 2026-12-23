@@ -3,6 +3,7 @@ import { apiReference } from '@scalar/hono-api-reference';
 import { cors } from 'hono/cors';
 import { HTTPException } from 'hono/http-exception';
 import { authMiddleware, requireScope } from '../auth/middleware.js';
+import { resolvePublicBaseUrl } from '../auth/oauth.service.js';
 import { AppError } from '../core/errors.js';
 import type { AppBindings } from '../core/types.js';
 import { checkDbHealth } from '../db/client.js';
@@ -14,6 +15,7 @@ import { createBloodPressureRoutes } from './routes/blood-pressure.routes.js';
 import { createBodyRoutes } from './routes/body.routes.js';
 import { createLabsRoutes } from './routes/labs.routes.js';
 import { createMealsRoutes } from './routes/meals.routes.js';
+import { createOAuthRoutes } from './routes/oauth.routes.js';
 import { createSleepRoutes } from './routes/sleep.routes.js';
 import { createSyncRoutes } from './routes/sync.routes.js';
 import { renderTokensUiHtml } from './ui/tokens-page.js';
@@ -43,7 +45,7 @@ export function createApp(): OpenAPIHono<AppBindings> {
       origin: origins.includes('*') ? '*' : origins,
       allowHeaders: ['Content-Type', 'Authorization', 'mcp-session-id', 'Last-Event-ID'],
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      exposeHeaders: ['mcp-session-id'],
+      exposeHeaders: ['mcp-session-id', 'WWW-Authenticate'],
     });
     return handler(c, next);
   });
@@ -51,6 +53,12 @@ export function createApp(): OpenAPIHono<AppBindings> {
   // Global error handler
   app.onError((err, c) => {
     if (err instanceof AppError) {
+      const headers: Record<string, string> = {};
+      if (err.statusCode === 401 && c.req.path === '/mcp') {
+        const baseUrl = resolvePublicBaseUrl(c.get('config'), c.req.url);
+        headers['WWW-Authenticate'] =
+          `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`;
+      }
       return c.json(
         {
           error: {
@@ -60,6 +68,7 @@ export function createApp(): OpenAPIHono<AppBindings> {
           },
         },
         err.statusCode as 400 | 401 | 403 | 404 | 409 | 422 | 500,
+        headers,
       );
     }
 
@@ -141,6 +150,9 @@ export function createApp(): OpenAPIHono<AppBindings> {
   v1.route('/', createSyncRoutes());
   v1.route('/analytics', createAnalyticsRoutes());
   app.route('/api/v1', v1);
+
+  // Public OAuth 2.1 Authorization Server & RFC 9728 discovery metadata
+  app.route('/', createOAuthRoutes());
 
   // Embedded MCP Server (Streamable HTTP) protected by Bearer JWT or hh_live_ API token
   app.all('/mcp', authMiddleware, requireScope('mcp'), mcpHandler);

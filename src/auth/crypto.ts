@@ -95,6 +95,22 @@ export async function sha256Hex(value: string): Promise<string> {
   return bytesToHex(new Uint8Array(digest));
 }
 
+export async function sha256Base64Url(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(value));
+  return bytesToBase64Url(new Uint8Array(digest));
+}
+
+export function constantTimeEqualString(a: string, b: string): boolean {
+  const bytesA = encoder.encode(a);
+  const bytesB = encoder.encode(b);
+  const maxLen = Math.max(bytesA.length, bytesB.length);
+  let diff = bytesA.length ^ bytesB.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0);
+  }
+  return diff === 0;
+}
+
 export function generateOpaqueToken(prefix = ''): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);

@@ -7,6 +7,10 @@ export interface RawEnv {
   DATABASE_URL?: string;
   PORT?: string;
   CORS_ORIGINS?: string;
+  PUBLIC_BASE_URL?: string;
+  OAUTH_CLIENT_ID?: string;
+  OAUTH_CLIENT_SECRET?: string;
+  OAUTH_ALLOWED_REDIRECT_PREFIXES?: string;
 }
 
 export interface AppConfig {
@@ -18,6 +22,10 @@ export interface AppConfig {
   databaseUrl: string;
   port: number;
   corsOrigins: string[];
+  publicBaseUrl?: string;
+  oauthClientId?: string;
+  oauthClientSecret?: string;
+  oauthAllowedRedirectPrefixes: string[];
 }
 
 function parsePositiveInt(value: string | undefined, fallback: number, name: string): number {
@@ -49,6 +57,13 @@ export function parseConfig(env: RawEnv): AppConfig {
     : corsRaw.split(',').map((s) => s.trim()).filter(Boolean);
 
   const inviteCode = env.INVITE_CODE?.trim() || undefined;
+  const publicBaseUrl = env.PUBLIC_BASE_URL?.trim().replace(/\/+$/, '') || undefined;
+  const oauthClientId = env.OAUTH_CLIENT_ID?.trim() || undefined;
+  const oauthClientSecret = env.OAUTH_CLIENT_SECRET?.trim() || undefined;
+  const oauthAllowedRedirectPrefixes = (env.OAUTH_ALLOWED_REDIRECT_PREFIXES ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   return {
     jwtSecret,
@@ -59,5 +74,9 @@ export function parseConfig(env: RawEnv): AppConfig {
     databaseUrl: env.DATABASE_URL?.trim() || 'file:./data/health.db',
     port: parsePositiveInt(env.PORT, 8787, 'PORT'),
     corsOrigins,
+    publicBaseUrl,
+    oauthClientId,
+    oauthClientSecret,
+    oauthAllowedRedirectPrefixes,
   };
 }

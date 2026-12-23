@@ -22,6 +22,7 @@ export function registerAnalyticsTools(
       days: z.number().int().min(1).max(365).optional().default(14),
       compare_previous_period: z.boolean().optional().default(false),
     },
+    { readOnlyHint: true, destructiveHint: false },
     async (args) => {
       try {
         const summary = await getHealthSummary(db, userId, args);
@@ -40,6 +41,7 @@ export function registerAnalyticsTools(
       to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
       days: z.number().int().min(1).max(365).optional().default(7),
     },
+    { readOnlyHint: true, destructiveHint: false },
     async (args) => {
       try {
         const result = await getNutritionAnalytics(db, userId, args);
@@ -65,6 +67,7 @@ export function registerAnalyticsTools(
       days: z.number().int().min(1).max(3650).optional().describe('Lookback window in days (optional; omit for full history)'),
       limit_per_biomarker: z.number().int().min(1).max(200).optional().describe('Keep only the latest N readings per biomarker'),
     },
+    { readOnlyHint: true, destructiveHint: false },
     async (args) => {
       try {
         const result = await getLabAnalytics(db, userId, args);

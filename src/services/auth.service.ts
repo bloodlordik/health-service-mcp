@@ -250,6 +250,29 @@ export async function registerUser(
   return issueTokenPair(db, config, userRow, input.device_name);
 }
 
+export async function authenticateUserCredentials(
+  db: DbClient,
+  email: string,
+  password: string,
+): Promise<typeof users.$inferSelect | null> {
+  const normalizedEmail = normalizeEmail(email);
+  if (!normalizedEmail || !password) {
+    return null;
+  }
+  const [user] = await db
+    .select()
+    .from(users)
+    .where(eq(users.email, normalizedEmail))
+    .limit(1);
+
+  if (!user) {
+    return null;
+  }
+
+  const ok = await verifyPassword(password, user.passwordHash);
+  return ok ? user : null;
+}
+
 export async function loginUser(
   db: DbClient,
   config: AppConfig,
@@ -259,19 +282,8 @@ export async function loginUser(
     device_name?: string;
   },
 ): Promise<AuthTokenPairResponse> {
-  const email = normalizeEmail(input.email);
-  const [user] = await db
-    .select()
-    .from(users)
-    .where(eq(users.email, email))
-    .limit(1);
-
+  const user = await authenticateUserCredentials(db, input.email, input.password);
   if (!user) {
-    throw new UnauthorizedError('Invalid email or password');
-  }
-
-  const ok = await verifyPassword(input.password, user.passwordHash);
-  if (!ok) {
     throw new UnauthorizedError('Invalid email or password');
   }
 

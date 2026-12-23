@@ -52,6 +52,7 @@ export function registerMealTools(
       timezone: z.string().optional().describe('IANA timezone (defaults to user timezone)'),
       items: z.array(mealItemSchema).min(1).describe('List of food items in this meal'),
     },
+    { readOnlyHint: false, destructiveHint: false },
     async (args) => {
       try {
         const meal = await createMeal(db, userId, {
@@ -78,6 +79,7 @@ export function registerMealTools(
       notes: z.string().nullable().optional(),
       items: z.array(mealItemSchema).min(1).optional(),
     },
+    { readOnlyHint: false, destructiveHint: false },
     async ({ meal_id, ...rest }) => {
       try {
         const updated = await updateMeal(db, userId, meal_id, rest);
@@ -94,6 +96,7 @@ export function registerMealTools(
     {
       meal_id: z.string().min(1).describe('ID of the meal to delete'),
     },
+    { readOnlyHint: false, destructiveHint: true },
     async ({ meal_id }) => {
       try {
         const result = await deleteMeal(db, userId, meal_id);
@@ -113,6 +116,7 @@ export function registerMealTools(
       to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('End date YYYY-MM-DD'),
       meal_type: mealTypeSchema.optional().describe('Optional filter by meal type'),
     },
+    { readOnlyHint: true, destructiveHint: false },
     async (args) => {
       try {
         const rows = await listMeals(db, userId, {

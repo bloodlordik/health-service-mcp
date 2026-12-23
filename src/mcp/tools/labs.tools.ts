@@ -25,6 +25,7 @@ export function registerLabTools(
       category: z.string().optional().describe('Optional category filter (e.g. Hormones, Lipids, CBC)'),
       include_empty: z.boolean().optional().default(true),
     },
+    { readOnlyHint: true, destructiveHint: false },
     async ({ query, category, include_empty }) => {
       try {
         const biomarkers = await getLabCatalog(db, userId, {
@@ -83,6 +84,7 @@ export function registerLabTools(
         )
         .min(1),
     },
+    { readOnlyHint: false, destructiveHint: false },
     async ({ records }) => {
       try {
         const result = await logLabResults(
@@ -104,6 +106,7 @@ export function registerLabTools(
       source_biomarker_id: z.string().min(1).describe('Duplicate biomarker ID to merge from (will be removed)'),
       target_biomarker_id: z.string().min(1).describe('Canonical biomarker ID to merge into'),
     },
+    { readOnlyHint: false, destructiveHint: true },
     async ({ source_biomarker_id, target_biomarker_id }) => {
       try {
         const result = await mergeLabBiomarkers(

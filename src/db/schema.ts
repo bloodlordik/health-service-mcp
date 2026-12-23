@@ -58,6 +58,25 @@ export const apiTokens = sqliteTable(
   (table) => [index('idx_api_tokens_user_id').on(table.userId)],
 );
 
+export const oauthAuthorizationCodes = sqliteTable(
+  'oauth_authorization_codes',
+  {
+    codeHash: text('code_hash').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    clientId: text('client_id').notNull(),
+    redirectUri: text('redirect_uri').notNull(),
+    codeChallenge: text('code_challenge').notNull(),
+    codeChallengeMethod: text('code_challenge_method').notNull().default('S256'),
+    scope: text('scope').notNull().default('mcp'),
+    expiresAt: text('expires_at').notNull(),
+    usedAt: text('used_at'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [index('idx_oauth_auth_codes_user_id').on(table.userId)],
+);
+
 // ---------------------------------------------------------------------------
 // 5.2 Nutrition (Meals & Daily Sync)
 // ---------------------------------------------------------------------------

@@ -37,6 +37,7 @@ export function registerHealthTools(
       lean_body_mass_kg: z.number().positive().optional().describe('Lean body mass in kilograms'),
       timezone: z.string().optional(),
     },
+    { readOnlyHint: false, destructiveHint: false },
     async (args) => {
       try {
         const stats = await upsertBodyMeasurements(db, userId, [
@@ -63,6 +64,7 @@ export function registerHealthTools(
       sleep_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
       timezone: z.string().optional(),
     },
+    { readOnlyHint: false, destructiveHint: false },
     async (args) => {
       try {
         const stats = await upsertSleepSessions(db, userId, [
@@ -95,6 +97,7 @@ export function registerHealthTools(
         })
         .optional(),
     },
+    { readOnlyHint: false, destructiveHint: false },
     async (args) => {
       try {
         const hasDaily =
@@ -164,6 +167,7 @@ export function registerHealthTools(
         .describe('Optional notes (e.g. arm used, posture, context)'),
       timezone: z.string().optional().describe('IANA timezone (defaults to user timezone)'),
     },
+    { readOnlyHint: false, destructiveHint: false },
     async (args) => {
       try {
         const result = await logBloodPressureRecord(db, userId, {
@@ -201,6 +205,7 @@ export function registerHealthTools(
         .describe('Categories to include'),
       deduplicate: z.boolean().optional().default(true),
     },
+    { readOnlyHint: true, destructiveHint: false },
     async ({ from, to, categories, deduplicate }) => {
       try {
         const out: Record<string, unknown> = { from, to };

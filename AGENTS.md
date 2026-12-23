@@ -48,21 +48,22 @@
 health-service-mcp/
   src/
     core/
-      config.ts              # Парсинг и валидация env (JWT_SECRET, TTL, ALLOW_REGISTRATION, INVITE_CODE, DATABASE_URL, PORT, CORS_ORIGINS)
+      config.ts              # Парсинг и валидация env (JWT_SECRET, TTL, ALLOW_REGISTRATION, INVITE_CODE, DATABASE_URL, PORT, CORS_ORIGINS, PUBLIC_BASE_URL, OAUTH_*)
       errors.ts              # AppError и подклассы (400/401/403/404/409/422)
       time.ts                # Чистые Web Standards (Intl.DateTimeFormat) утилиты для дат, IANA-таймзон, периодов и детекции naps
       types.ts               # AppBindings, AppVariables, AuthScope, RuntimeName
     db/
-      schema.ts              # Единая Drizzle SQLite-схема (13 таблиц, FK onDelete: 'cascade', индексы)
+      schema.ts              # Единая Drizzle SQLite-схема (14 таблиц, включая oauth_authorization_codes, FK onDelete: 'cascade', индексы)
       client.ts              # Общий async-тип DbClient и checkDbHealth()
       adapters/
         d1.ts                # Адаптер Cloudflare D1
         sqlite.ts            # Адаптер @libsql/client (PRAGMA foreign_keys = ON, WAL для file:*, migrate())
       migrations/            # SQL-миграции drizzle-kit (0000_useful_vulture.sql + meta/)
     auth/
-      crypto.ts              # PBKDF2-SHA256 (100_000 итераций), constant-time сравнение, SHA-256, генерация hh_live_ токенов
+      crypto.ts              # PBKDF2-SHA256 (100_000 итераций), constant-time сравнение, SHA-256 hex/base64url, генерация hh_live_ и opaque-токенов
       jwt.ts                 # Выпуск/проверка HS256 access и refresh JWT через jose
       middleware.ts          # authMiddleware, requireScope(), requireJwtSession, requireRestMethodScope, getAuthUserId()
+      oauth.service.ts       # OAuth 2.1 (статические client_id/secret, allowlist redirect_uri, PKCE S256, persistent refresh, revoke)
     services/                # Вся бизнес-логика (не зависит от HTTP, MCP и runtime)
       auth.service.ts        # Регистрация, логин, refresh с ротацией, logout, профиль, API-токены
       meals.service.ts       # CRUD meals + meal_items, автопересчёт total_*, изоляция по userId
@@ -81,6 +82,7 @@ health-service-mcp/
         tokens-page.ts       # Встроенный Web UI (логин/регистрация, управление API/MCP-токенами, сниппеты)
       routes/
         auth.routes.ts
+        oauth.routes.ts        # /.well-known/oauth-*, /oauth/authorize, /oauth/token, /oauth/revoke
         meals.routes.ts
         activity.routes.ts
         sleep.routes.ts
@@ -111,6 +113,7 @@ health-service-mcp/
     blood-pressure.test.ts
     labs.test.ts
     mcp.test.ts
+    oauth.test.ts
   drizzle.config.ts
   wrangler.toml
   Dockerfile
@@ -156,6 +159,10 @@ health-service-mcp/
 - `DATABASE_URL` (только Docker, по умолчанию `file:./data/health.db`, в Compose `file:/data/health.db`).
 - `PORT` (только Docker, по умолчанию `8787`).
 - `CORS_ORIGINS` (по умолчанию `*`, или список через запятую).
+- `PUBLIC_BASE_URL` (опционально, для OAuth 2.1) — публичный HTTPS-домен сервиса без завершающего `/` (для `issuer`, `/.well-known/*` и заголовка `WWW-Authenticate` на `/mcp`).
+- `OAUTH_CLIENT_ID` (опционально, для OAuth 2.1) — статический Client ID для подключения Gemini App.
+- `OAUTH_CLIENT_SECRET` (опционально, для OAuth 2.1) — статический Client Secret (хранить как секрет).
+- `OAUTH_ALLOWED_REDIRECT_PREFIXES` (опционально) — дополнительные разрешённые префиксы `redirect_uri` через запятую (например `http://localhost:`).
 
 ### Локальный запуск и деплой в Docker
 
