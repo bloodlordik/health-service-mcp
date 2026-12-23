@@ -12,5 +12,5 @@ CORS_ORIGINS = "*"
 [[d1_databases]]
 binding = "DB"
 database_name = "health-hub-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "ec031ca9-0e51-486d-8737-f5a40a3986c7"
 migrations_dir = "src/db/migrations"
