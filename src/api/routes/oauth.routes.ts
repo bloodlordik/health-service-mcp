@@ -5,9 +5,11 @@ import {
   exchangeAuthorizationCode,
   OAuthError,
   refreshOAuthToken,
+  registerOAuthClient,
   resolvePublicBaseUrl,
   revokeOAuthToken,
   validateAuthorizeRequest,
+  validateResourceParam,
   type ValidatedAuthorizeRequest,
 } from '../../auth/oauth.service.js';
 import type { AppBindings } from '../../core/types.js';
@@ -22,6 +24,28 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function getClientDisplayInfo(params: ValidatedAuthorizeRequest): {
+  title: string;
+  domain?: string;
+} {
+  const { client } = params;
+  if (client.type === 'cimd') {
+    let domain: string | undefined;
+    try {
+      domain = new URL(client.clientId).origin;
+    } catch {
+      domain = undefined;
+    }
+    return {
+      title: client.clientName || domain || client.clientId,
+      domain,
+    };
+  }
+  return {
+    title: client.clientName || client.clientId,
+  };
+}
+
 function renderOAuthAuthorizePage(opts: {
   params: ValidatedAuthorizeRequest;
   email?: string;
@@ -34,6 +58,15 @@ function renderOAuthAuthorizePage(opts: {
   const stateInput =
     params.state !== undefined
       ? `<input type="hidden" name="state" value="${escapeHtml(params.state)}" />`
+      : '';
+  const resourceInput =
+    params.resource !== undefined
+      ? `<input type="hidden" name="resource" value="${escapeHtml(params.resource)}" />`
+      : '';
+  const display = getClientDisplayInfo(params);
+  const cimdOriginBlock =
+    params.client.type === 'cimd'
+      ? `<br />Источник (CIMD): <strong>${escapeHtml(display.domain ?? params.clientId)}</strong><br /><span class="client-url">${escapeHtml(params.clientId)}</span>`
       : '';
 
   return `<!DOCTYPE html>
@@ -113,8 +146,14 @@ function renderOAuthAuthorizePage(opts: {
       border: 1px solid var(--border);
       font-size: 13px;
       color: var(--text-muted);
+      word-break: break-word;
     }
     .scope-box strong { color: var(--text); }
+    .client-url {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
     .error {
       margin: 0 0 16px;
       padding: 10px 12px;
@@ -165,7 +204,7 @@ function renderOAuthAuthorizePage(opts: {
     <h1>Подключение к Health Hub</h1>
     <p class="subtitle">Войдите в свой аккаунт, чтобы разрешить внешнему приложению доступ через MCP.</p>
     <div class="scope-box">
-      Клиент: <strong>${escapeHtml(params.clientId)}</strong><br />
+      Клиент: <strong>${escapeHtml(display.title)}</strong>${cimdOriginBlock}<br />
       Запрашиваемые права: <strong>${escapeHtml(params.scope)}</strong>
     </div>
     ${errorBlock}
@@ -174,6 +213,7 @@ function renderOAuthAuthorizePage(opts: {
       <input type="hidden" name="client_id" value="${escapeHtml(params.clientId)}" />
       <input type="hidden" name="redirect_uri" value="${escapeHtml(params.redirectUri)}" />
       ${stateInput}
+      ${resourceInput}
       <input type="hidden" name="code_challenge" value="${escapeHtml(params.codeChallenge)}" />
       <input type="hidden" name="code_challenge_method" value="${escapeHtml(params.codeChallengeMethod)}" />
       <input type="hidden" name="scope" value="${escapeHtml(params.scope)}" />
@@ -270,8 +310,13 @@ async function parseOAuthRequestBody(
 export function createOAuthRoutes(): Hono<AppBindings> {
   const app = new Hono<AppBindings>();
 
-  const protectedResourceMetadata = (c: { get: (k: 'config') => AppBindings['Variables']['config']; req: { url: string }; json: (data: unknown, status?: 200) => Response }) => {
+  const protectedResourceMetadata = (c: {
+    get: <K extends keyof AppBindings['Variables']>(k: K) => AppBindings['Variables'][K];
+    req: { url: string; path: string };
+    json: (data: unknown, status?: 200) => Response;
+  }) => {
     const baseUrl = resolvePublicBaseUrl(c.get('config'), c.req.url);
+    c.get('logger')?.info('oauth.discovery', { path: c.req.path, status: 200 });
     return c.json(
       {
         resource: `${baseUrl}/mcp`,
@@ -288,44 +333,132 @@ export function createOAuthRoutes(): Hono<AppBindings> {
 
   app.get('/.well-known/oauth-authorization-server', (c) => {
     const baseUrl = resolvePublicBaseUrl(c.get('config'), c.req.url);
+    c.get('logger')?.info('oauth.discovery', { path: c.req.path, status: 200 });
     return c.json(
       {
         issuer: baseUrl,
         authorization_endpoint: `${baseUrl}/oauth/authorize`,
         token_endpoint: `${baseUrl}/oauth/token`,
+        registration_endpoint: `${baseUrl}/oauth/register`,
         revocation_endpoint: `${baseUrl}/oauth/revoke`,
+        client_id_metadata_document_supported: true,
         response_types_supported: ['code'],
         grant_types_supported: ['authorization_code', 'refresh_token'],
         code_challenge_methods_supported: ['S256'],
-        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+        token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
         scopes_supported: ['mcp'],
       },
       200,
     );
   });
 
-  app.get('/oauth/authorize', (c) => {
-    const config = c.get('config');
+  app.post('/oauth/register', async (c) => {
+    const db = c.get('db');
+    const logger = c.get('logger');
+    c.header('Cache-Control', 'no-store');
+    c.header('Pragma', 'no-cache');
+
+    let rawBody: unknown;
     try {
-      const params = validateAuthorizeRequest(
-        {
-          response_type: c.req.query('response_type'),
-          client_id: c.req.query('client_id'),
-          redirect_uri: c.req.query('redirect_uri'),
-          state: c.req.query('state'),
-          code_challenge: c.req.query('code_challenge'),
-          code_challenge_method: c.req.query('code_challenge_method'),
-          scope: c.req.query('scope'),
-        },
-        config,
-        { requireResponseType: true },
+      rawBody = await c.req.json();
+    } catch {
+      logger?.warn('oauth.register', {
+        status: 400,
+        error: 'invalid_client_metadata',
+        errorReason: 'Invalid JSON body',
+      });
+      return c.json(
+        { error: 'invalid_client_metadata', error_description: 'Request body must be valid JSON' },
+        400,
       );
+    }
+
+    const bodyObj =
+      rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+
+    try {
+      const registered = await registerOAuthClient(db, rawBody);
+      logger?.info('oauth.register', {
+        client_name: registered.client_name,
+        redirect_uris: registered.redirect_uris,
+        token_endpoint_auth_method: registered.token_endpoint_auth_method,
+        client_id: registered.client_id,
+        status: 201,
+      });
+      return c.json(registered, 201);
+    } catch (err) {
+      if (err instanceof OAuthError) {
+        logger?.warn('oauth.register', {
+          client_name: typeof bodyObj['client_name'] === 'string' ? bodyObj['client_name'] : undefined,
+          redirect_uris: Array.isArray(bodyObj['redirect_uris']) ? bodyObj['redirect_uris'] : undefined,
+          token_endpoint_auth_method:
+            typeof bodyObj['token_endpoint_auth_method'] === 'string'
+              ? bodyObj['token_endpoint_auth_method']
+              : 'none',
+          status: err.statusCode,
+          error: err.oauthError,
+          errorReason: err.errorDescription,
+        });
+        return c.json(
+          { error: err.oauthError, error_description: err.errorDescription },
+          err.statusCode,
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/oauth/authorize', async (c) => {
+    const config = c.get('config');
+    const db = c.get('db');
+    const logger = c.get('logger');
+    const baseUrl = resolvePublicBaseUrl(config, c.req.url);
+    const rawParams = {
+      response_type: c.req.query('response_type'),
+      client_id: c.req.query('client_id'),
+      redirect_uri: c.req.query('redirect_uri'),
+      state: c.req.query('state'),
+      code_challenge: c.req.query('code_challenge'),
+      code_challenge_method: c.req.query('code_challenge_method'),
+      scope: c.req.query('scope'),
+      resource: c.req.query('resource'),
+    };
+
+    try {
+      const params = await validateAuthorizeRequest(
+        db,
+        rawParams,
+        config,
+        baseUrl,
+        { requireResponseType: true },
+        logger,
+      );
+
+      logger?.info('oauth.authorize.get', {
+        clientType: params.client.type,
+        clientId: params.clientId,
+        redirectUri: params.redirectUri,
+        scope: params.scope,
+        resource: params.resource,
+        status: 200,
+      });
 
       c.header('Cache-Control', 'no-store');
       c.header('X-Frame-Options', 'DENY');
       return c.html(renderOAuthAuthorizePage({ params }), 200);
     } catch (err) {
       if (err instanceof OAuthError) {
+        logger?.warn('oauth.authorize.get', {
+          clientId: rawParams.client_id,
+          redirectUri: rawParams.redirect_uri,
+          scope: rawParams.scope,
+          resource: rawParams.resource,
+          status: err.statusCode,
+          error: err.oauthError,
+          errorReason: err.errorDescription,
+        });
         c.header('Cache-Control', 'no-store');
         const accept = c.req.header('accept') ?? '';
         if (accept.includes('text/html')) {
@@ -343,13 +476,31 @@ export function createOAuthRoutes(): Hono<AppBindings> {
   app.post('/oauth/authorize', async (c) => {
     const config = c.get('config');
     const db = c.get('db');
+    const logger = c.get('logger');
+    const baseUrl = resolvePublicBaseUrl(config, c.req.url);
     const body = await parseOAuthRequestBody(c);
 
     let params: ValidatedAuthorizeRequest;
     try {
-      params = validateAuthorizeRequest(body, config, { requireResponseType: false });
+      params = await validateAuthorizeRequest(
+        db,
+        body,
+        config,
+        baseUrl,
+        { requireResponseType: false },
+        logger,
+      );
     } catch (err) {
       if (err instanceof OAuthError) {
+        logger?.warn('oauth.authorize.post', {
+          clientId: body['client_id'],
+          redirectUri: body['redirect_uri'],
+          scope: body['scope'],
+          resource: body['resource'],
+          status: err.statusCode,
+          error: err.oauthError,
+          errorReason: err.errorDescription,
+        });
         c.header('Cache-Control', 'no-store');
         const accept = c.req.header('accept') ?? '';
         if (accept.includes('text/html')) {
@@ -368,6 +519,16 @@ export function createOAuthRoutes(): Hono<AppBindings> {
     const user = await authenticateUserCredentials(db, email, password);
 
     if (!user) {
+      logger?.warn('oauth.authorize.post', {
+        clientType: params.client.type,
+        clientId: params.clientId,
+        redirectUri: params.redirectUri,
+        scope: params.scope,
+        resource: params.resource,
+        status: 401,
+        error: 'invalid_credentials',
+        errorReason: 'Invalid email or password',
+      });
       c.header('Cache-Control', 'no-store');
       c.header('X-Frame-Options', 'DENY');
       return c.html(
@@ -387,6 +548,7 @@ export function createOAuthRoutes(): Hono<AppBindings> {
       codeChallenge: params.codeChallenge,
       codeChallengeMethod: params.codeChallengeMethod,
       scope: params.scope,
+      resource: params.resource,
     });
 
     const redirectUrl = new URL(params.redirectUri);
@@ -395,6 +557,15 @@ export function createOAuthRoutes(): Hono<AppBindings> {
       redirectUrl.searchParams.set('state', params.state);
     }
 
+    logger?.info('oauth.authorize.post', {
+      clientType: params.client.type,
+      clientId: params.clientId,
+      redirectUri: params.redirectUri,
+      scope: params.scope,
+      resource: params.resource,
+      status: 302,
+    });
+
     c.header('Cache-Control', 'no-store');
     return c.redirect(redirectUrl.toString(), 302);
   });
@@ -402,22 +573,49 @@ export function createOAuthRoutes(): Hono<AppBindings> {
   app.post('/oauth/token', async (c) => {
     const config = c.get('config');
     const db = c.get('db');
+    const logger = c.get('logger');
+    const baseUrl = resolvePublicBaseUrl(config, c.req.url);
     c.header('Cache-Control', 'no-store');
     c.header('Pragma', 'no-cache');
 
     const body = await parseOAuthRequestBody(c);
+    const authHeader = c.req.header('Authorization') ?? c.req.header('authorization');
+    const hasBasicAuth = Boolean(authHeader && authHeader.startsWith('Basic '));
+    const hasCode = Boolean(body['code']);
+    const hasCodeVerifier = Boolean(body['code_verifier']);
+    const grantType = body['grant_type'];
+    const redirectUri = body['redirect_uri'];
+    const rawResource = body['resource'];
+
+    let clientType: string | undefined;
+    let clientAuthMethod: string | undefined;
 
     try {
-      const authHeader = c.req.header('Authorization') ?? c.req.header('authorization');
-      const clientId = authenticateOAuthClient(authHeader, body, config);
-      const grantType = body['grant_type'];
+      const authenticated = await authenticateOAuthClient(db, authHeader, body, config, logger);
+      clientType = authenticated.client.type;
+      clientAuthMethod = authenticated.clientAuthMethod;
+      const resource = validateResourceParam(rawResource, baseUrl);
 
       if (grantType === 'authorization_code') {
         const result = await exchangeAuthorizationCode(db, config, {
-          clientId,
+          clientId: authenticated.client.clientId,
           code: body['code'],
-          redirectUri: body['redirect_uri'],
+          redirectUri,
           codeVerifier: body['code_verifier'],
+          resource,
+        });
+        logger?.info('oauth.token', {
+          grantType,
+          clientType,
+          clientAuthMethod,
+          hasBasicAuth,
+          hasCode,
+          hasCodeVerifier,
+          redirectUri,
+          resource,
+          status: 200,
+          responseKeys: Object.keys(result),
+          expiresInType: typeof result.expires_in,
         });
         return c.json(result, 200);
       }
@@ -425,6 +623,21 @@ export function createOAuthRoutes(): Hono<AppBindings> {
       if (grantType === 'refresh_token') {
         const result = await refreshOAuthToken(db, config, {
           refreshToken: body['refresh_token'],
+          resource,
+          scope: body['scope'],
+        });
+        logger?.info('oauth.token', {
+          grantType,
+          clientType,
+          clientAuthMethod,
+          hasBasicAuth,
+          hasCode,
+          hasCodeVerifier,
+          redirectUri,
+          resource,
+          status: 200,
+          responseKeys: Object.keys(result),
+          expiresInType: typeof result.expires_in,
         });
         return c.json(result, 200);
       }
@@ -436,6 +649,19 @@ export function createOAuthRoutes(): Hono<AppBindings> {
       );
     } catch (err) {
       if (err instanceof OAuthError) {
+        logger?.warn('oauth.token', {
+          grantType,
+          clientType,
+          clientAuthMethod,
+          hasBasicAuth,
+          hasCode,
+          hasCodeVerifier,
+          redirectUri,
+          resource: rawResource,
+          status: err.statusCode,
+          error: err.oauthError,
+          errorReason: err.errorDescription,
+        });
         return c.json(
           { error: err.oauthError, error_description: err.errorDescription },
           err.statusCode,
@@ -448,16 +674,31 @@ export function createOAuthRoutes(): Hono<AppBindings> {
   app.post('/oauth/revoke', async (c) => {
     const config = c.get('config');
     const db = c.get('db');
+    const logger = c.get('logger');
     c.header('Cache-Control', 'no-store');
     c.header('Pragma', 'no-cache');
 
     const body = await parseOAuthRequestBody(c);
+    const hasToken = Boolean(body['token']);
+
+    let clientType: string | undefined;
+    let clientAuthMethod: string | undefined;
 
     try {
       const authHeader = c.req.header('Authorization') ?? c.req.header('authorization');
-      authenticateOAuthClient(authHeader, body, config);
+      const authenticated = await authenticateOAuthClient(db, authHeader, body, config, logger);
+      clientType = authenticated.client.type;
+      clientAuthMethod = authenticated.clientAuthMethod;
     } catch (err) {
       if (err instanceof OAuthError) {
+        logger?.warn('oauth.revoke', {
+          clientType,
+          clientAuthMethod,
+          hasToken,
+          status: err.statusCode,
+          error: err.oauthError,
+          errorReason: err.errorDescription,
+        });
         return c.json(
           { error: err.oauthError, error_description: err.errorDescription },
           err.statusCode,
@@ -467,6 +708,12 @@ export function createOAuthRoutes(): Hono<AppBindings> {
     }
 
     await revokeOAuthToken(db, body['token']);
+    logger?.info('oauth.revoke', {
+      clientType,
+      clientAuthMethod,
+      hasToken,
+      status: 200,
+    });
     return c.json({ revoked: true }, 200);
   });
 

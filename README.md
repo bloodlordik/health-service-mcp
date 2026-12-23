@@ -69,10 +69,12 @@ npm run deploy:worker
 | `DATABASE_URL` | Docker | `file:./data/health.db` | SQLite/LibSQL URL (`file:/data/health.db` in Docker) |
 | `PORT` | Docker | `8787` | HTTP server listen port |
 | `CORS_ORIGINS` | No | `*` | Comma-separated allowed CORS origins |
+| `LOG_LEVEL` | No | `info` | Structured JSON log level (`debug \| info \| warn \| error`) |
 | `PUBLIC_BASE_URL` | OAuth | Request origin | Public HTTPS base URL without trailing `/` (for OAuth `issuer` and `/.well-known/*`) |
-| `OAUTH_CLIENT_ID` | OAuth | — | Static OAuth 2.1 Client ID for Gemini App MCP connector |
-| `OAUTH_CLIENT_SECRET` | OAuth | — | Static OAuth 2.1 Client Secret (keep secret in `.env` / `wrangler secret`) |
-| `OAUTH_ALLOWED_REDIRECT_PREFIXES` | No | — | Extra comma-separated allowed redirect URI prefixes (e.g. `http://localhost:`) |
+| `OAUTH_CLIENT_ID` | No | — | Optional static OAuth 2.1 Client ID (backwards compatibility) |
+| `OAUTH_CLIENT_SECRET` | No | — | Optional static OAuth 2.1 Client Secret (keep secret in `.env` / `wrangler secret`) |
+| `OAUTH_ALLOWED_REDIRECT_PREFIXES` | No | — | Extra comma-separated allowed redirect URI prefixes for static client (e.g. `http://localhost:`) |
+| `CIMD_ALLOWED_HOSTS` | No | — | Optional comma-separated host allowlist for CIMD metadata document fetches |
 
 ---
 
@@ -302,20 +304,22 @@ Authenticate with either a JWT access token or a long-lived `hh_live_...` API to
 }
 ```
 
-### Gemini App (OAuth 2.1 + PKCE)
+### Gemini Web, Claude, ChatGPT & MCP Inspector (OAuth 2.1 DCR + CIMD + PKCE)
 
-The server exposes a minimal OAuth 2.1 Authorization Server (static `Client ID` / `Client Secret`, PKCE `S256`, persistent non-rotating `refresh_token`, and RFC 9728 discovery metadata) at:
-- `GET /.well-known/oauth-protected-resource`
+The server exposes an OAuth 2.1 Authorization Server supporting **Dynamic Client Registration (RFC 7591)**, **Client ID Metadata Documents (CIMD)**, optional **static credentials**, PKCE `S256`, RFC 8707 `resource` indicators, persistent non-rotating `refresh_token`, and RFC 9728 discovery metadata:
+- `GET /.well-known/oauth-protected-resource` (and `/mcp`)
 - `GET /.well-known/oauth-authorization-server`
+- `POST /oauth/register` (DCR for public `none` and confidential clients)
 - `GET /oauth/authorize` & `POST /oauth/authorize`
 - `POST /oauth/token` (`authorization_code`, `refresh_token`)
 - `POST /oauth/revoke`
 
-To connect in Gemini App:
-1. Set `PUBLIC_BASE_URL`, `OAUTH_CLIENT_ID`, and `OAUTH_CLIENT_SECRET` (for Workers, run `wrangler secret put OAUTH_CLIENT_SECRET`).
+To connect **without manual tokens or client secrets**:
+1. Set `PUBLIC_BASE_URL` (and optionally `LOG_LEVEL=info` to inspect structured JSON logs via `wrangler tail` or `docker logs`).
 2. Verify `https://<your-domain>/.well-known/oauth-authorization-server` returns HTTP `200` JSON.
-3. Open **Connected Apps → + Custom** (`https://gemini.google.com/customize/connectors`) and enter `https://<your-domain>/mcp`.
-4. Expand **Additional settings**, enter `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET`, click **Next**, and sign in with your Health Hub email and password.
+3. Add `https://<your-domain>/mcp` in your MCP client (e.g. Gemini App **Connected Apps → + Custom**) and sign in with your Health Hub email and password.
+
+Static `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` remain supported for backwards compatibility.
 
 ### Available MCP Tools
 - `log_meal`, `update_meal`, `delete_meal`, `get_meals`

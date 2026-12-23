@@ -111,8 +111,8 @@ export function constantTimeEqualString(a: string, b: string): boolean {
   return diff === 0;
 }
 
-export function generateOpaqueToken(prefix = ''): string {
-  const bytes = new Uint8Array(32);
+export function generateOpaqueToken(prefix = '', byteLength = 32): string {
+  const bytes = new Uint8Array(byteLength);
   crypto.getRandomValues(bytes);
   return `${prefix}${bytesToBase64Url(bytes)}`;
 }

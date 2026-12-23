@@ -48,12 +48,13 @@
 health-service-mcp/
   src/
     core/
-      config.ts              # Парсинг и валидация env (JWT_SECRET, TTL, ALLOW_REGISTRATION, INVITE_CODE, DATABASE_URL, PORT, CORS_ORIGINS, PUBLIC_BASE_URL, OAUTH_*)
+      config.ts              # Парсинг и валидация env (JWT_SECRET, TTL, ALLOW_REGISTRATION, INVITE_CODE, DATABASE_URL, PORT, CORS_ORIGINS, LOG_LEVEL, PUBLIC_BASE_URL, OAUTH_*, CIMD_*)
       errors.ts              # AppError и подклассы (400/401/403/404/409/422)
+      logger.ts              # Структурированный JSON-логгер с redact() для секретов/токенов/паролей
       time.ts                # Чистые Web Standards (Intl.DateTimeFormat) утилиты для дат, IANA-таймзон, периодов и детекции naps
       types.ts               # AppBindings, AppVariables, AuthScope, RuntimeName
     db/
-      schema.ts              # Единая Drizzle SQLite-схема (14 таблиц, включая oauth_authorization_codes, FK onDelete: 'cascade', индексы)
+      schema.ts              # Единая Drizzle SQLite-схема (16 таблиц, включая oauth_clients, oauth_cimd_cache, oauth_authorization_codes, FK onDelete: 'cascade', индексы)
       client.ts              # Общий async-тип DbClient и checkDbHealth()
       adapters/
         d1.ts                # Адаптер Cloudflare D1
@@ -61,9 +62,10 @@ health-service-mcp/
       migrations/            # SQL-миграции drizzle-kit (0000_useful_vulture.sql + meta/)
     auth/
       crypto.ts              # PBKDF2-SHA256 (100_000 итераций), constant-time сравнение, SHA-256 hex/base64url, генерация hh_live_ и opaque-токенов
-      jwt.ts                 # Выпуск/проверка HS256 access и refresh JWT через jose
+      jwt.ts                 # Выпуск/проверка HS256 access (опциональный aud) и refresh JWT через jose
       middleware.ts          # authMiddleware, requireScope(), requireJwtSession, requireRestMethodScope, getAuthUserId()
-      oauth.service.ts       # OAuth 2.1 (статические client_id/secret, allowlist redirect_uri, PKCE S256, persistent refresh, revoke)
+      cimd.service.ts        # CIMD (Client ID Metadata Documents): валидация URL, SSRF-защита, кэширование в oauth_cimd_cache
+      oauth.service.ts       # OAuth 2.1 (DCR RFC 7591, CIMD, static client, PKCE S256, RFC 8707 resource, persistent refresh, revoke)
     services/                # Вся бизнес-логика (не зависит от HTTP, MCP и runtime)
       auth.service.ts        # Регистрация, логин, refresh с ротацией, logout, профиль, API-токены
       meals.service.ts       # CRUD meals + meal_items, автопересчёт total_*, изоляция по userId
@@ -76,13 +78,15 @@ health-service-mcp/
       sync.service.ts        # Пакетный sync/batch и RFC 4180 парсеры Health Connect CSV
       analytics.service.ts   # daily-series, summary (тренды, энергобаланс, compare_previous_period), nutrition и lab analytics
     api/
-      app.ts                 # Сборка OpenAPIHono, CORS, error handler, / и /tokens (Web UI), /health, /openapi.json, /docs, /api/v1/*, /mcp
+      app.ts                 # Сборка OpenAPIHono, requestLogger, CORS, error handler, / и /tokens (Web UI), /health, /openapi.json, /docs, /api/v1/*, /mcp
       schemas.ts             # Общие Zod/OpenAPI схемы запросов и ответов (в т.ч. явные DTO-схемы)
+      middleware/
+        request-logger.ts    # Глобальный HTTP-логгер, проброс X-Request-Id (cf-ray / UUID)
       ui/
         tokens-page.ts       # Встроенный Web UI (логин/регистрация, управление API/MCP-токенами, сниппеты)
       routes/
         auth.routes.ts
-        oauth.routes.ts        # /.well-known/oauth-*, /oauth/authorize, /oauth/token, /oauth/revoke
+        oauth.routes.ts        # /.well-known/oauth-*, /oauth/register, /oauth/authorize, /oauth/token, /oauth/revoke
         meals.routes.ts
         activity.routes.ts
         sleep.routes.ts
@@ -114,6 +118,7 @@ health-service-mcp/
     labs.test.ts
     mcp.test.ts
     oauth.test.ts
+    oauth-dcr-cimd.test.ts
   drizzle.config.ts
   wrangler.toml
   Dockerfile
@@ -159,10 +164,12 @@ health-service-mcp/
 - `DATABASE_URL` (только Docker, по умолчанию `file:./data/health.db`, в Compose `file:/data/health.db`).
 - `PORT` (только Docker, по умолчанию `8787`).
 - `CORS_ORIGINS` (по умолчанию `*`, или список через запятую).
+- `LOG_LEVEL` (`debug`/`info`/`warn`/`error`, по умолчанию `info`) — уровень структурированных JSON-логов.
 - `PUBLIC_BASE_URL` (опционально, для OAuth 2.1) — публичный HTTPS-домен сервиса без завершающего `/` (для `issuer`, `/.well-known/*` и заголовка `WWW-Authenticate` на `/mcp`).
-- `OAUTH_CLIENT_ID` (опционально, для OAuth 2.1) — статический Client ID для подключения Gemini App.
-- `OAUTH_CLIENT_SECRET` (опционально, для OAuth 2.1) — статический Client Secret (хранить как секрет).
-- `OAUTH_ALLOWED_REDIRECT_PREFIXES` (опционально) — дополнительные разрешённые префиксы `redirect_uri` через запятую (например `http://localhost:`).
+- `OAUTH_CLIENT_ID` (опционально, для обратной совместимости) — статический Client ID.
+- `OAUTH_CLIENT_SECRET` (опционально, для обратной совместимости) — статический Client Secret (хранить как секрет).
+- `OAUTH_ALLOWED_REDIRECT_PREFIXES` (опционально) — дополнительные разрешённые префиксы `redirect_uri` для статического клиента через запятую (например `http://localhost:`).
+- `CIMD_ALLOWED_HOSTS` (опционально) — белый список доменов для загрузки CIMD-документов через запятую.
 
 ### Локальный запуск и деплой в Docker
 

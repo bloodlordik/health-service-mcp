@@ -1,3 +1,5 @@
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
 export interface RawEnv {
   JWT_SECRET?: string;
   JWT_ACCESS_TTL_SEC?: string;
@@ -7,10 +9,13 @@ export interface RawEnv {
   DATABASE_URL?: string;
   PORT?: string;
   CORS_ORIGINS?: string;
+  LOG_LEVEL?: string;
   PUBLIC_BASE_URL?: string;
   OAUTH_CLIENT_ID?: string;
   OAUTH_CLIENT_SECRET?: string;
   OAUTH_ALLOWED_REDIRECT_PREFIXES?: string;
+  CIMD_ALLOWED_HOSTS?: string;
+  CIMD_ALLOW_HTTP?: string;
 }
 
 export interface AppConfig {
@@ -22,10 +27,13 @@ export interface AppConfig {
   databaseUrl: string;
   port: number;
   corsOrigins: string[];
+  logLevel: LogLevel;
   publicBaseUrl?: string;
   oauthClientId?: string;
   oauthClientSecret?: string;
   oauthAllowedRedirectPrefixes: string[];
+  cimdAllowedHosts: string[];
+  cimdAllowHttp: boolean;
 }
 
 function parsePositiveInt(value: string | undefined, fallback: number, name: string): number {
@@ -43,6 +51,14 @@ function parseBoolean(value: string | undefined, fallback: boolean): boolean {
   if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
   if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
   return fallback;
+}
+
+function parseLogLevel(value: string | undefined): LogLevel {
+  const normalized = value?.trim().toLowerCase();
+  if (normalized === 'debug' || normalized === 'info' || normalized === 'warn' || normalized === 'error') {
+    return normalized;
+  }
+  return 'info';
 }
 
 export function parseConfig(env: RawEnv): AppConfig {
@@ -64,6 +80,10 @@ export function parseConfig(env: RawEnv): AppConfig {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+  const cimdAllowedHosts = (env.CIMD_ALLOWED_HOSTS ?? '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
 
   return {
     jwtSecret,
@@ -74,9 +94,12 @@ export function parseConfig(env: RawEnv): AppConfig {
     databaseUrl: env.DATABASE_URL?.trim() || 'file:./data/health.db',
     port: parsePositiveInt(env.PORT, 8787, 'PORT'),
     corsOrigins,
+    logLevel: parseLogLevel(env.LOG_LEVEL),
     publicBaseUrl,
     oauthClientId,
     oauthClientSecret,
     oauthAllowedRedirectPrefixes,
+    cimdAllowedHosts,
+    cimdAllowHttp: parseBoolean(env.CIMD_ALLOW_HTTP, false),
   };
 }

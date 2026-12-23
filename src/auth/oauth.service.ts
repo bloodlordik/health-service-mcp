@@ -1,8 +1,10 @@
 import { and, eq, isNull } from 'drizzle-orm';
 import type { AppConfig } from '../core/config.js';
+import type { Logger } from '../core/logger.js';
 import { nowUtcIso } from '../core/time.js';
 import type { DbClient } from '../db/client.js';
-import { oauthAuthorizationCodes, refreshTokens, users } from '../db/schema.js';
+import { oauthAuthorizationCodes, oauthClients, refreshTokens, users } from '../db/schema.js';
+import { isCimdClientId, resolveCimdClient } from './cimd.service.js';
 import {
   constantTimeEqualString,
   generateOpaqueToken,
@@ -15,7 +17,9 @@ export type OAuthErrorCode =
   | 'invalid_request'
   | 'invalid_client'
   | 'invalid_grant'
-  | 'unsupported_grant_type';
+  | 'unsupported_grant_type'
+  | 'invalid_redirect_uri'
+  | 'invalid_client_metadata';
 
 export class OAuthError extends Error {
   public readonly statusCode: 400 | 401;
@@ -31,6 +35,20 @@ export class OAuthError extends Error {
   }
 }
 
+export type OAuthClientType = 'static' | 'dcr' | 'cimd';
+export type OAuthTokenAuthMethod = 'none' | 'client_secret_post' | 'client_secret_basic';
+
+export interface ResolvedOAuthClient {
+  type: OAuthClientType;
+  clientId: string;
+  clientName?: string;
+  clientUri?: string;
+  logoUri?: string;
+  redirectUris: string[];
+  tokenEndpointAuthMethod: OAuthTokenAuthMethod | 'client_secret_both';
+  clientSecretHash?: string | null;
+}
+
 export const GOOGLE_ALLOWED_REDIRECT_PREFIXES: readonly string[] = [
   'https://oauth-redirect.googleusercontent.com/r/',
   'https://oauth-redirect-sandbox.googleusercontent.com/r/',
@@ -39,6 +57,13 @@ export const GOOGLE_ALLOWED_REDIRECT_PREFIXES: readonly string[] = [
   'https://oauth-redirect-sandbox.googleusercontent.com/a/',
   'https://oauth-redirect-test.googleusercontent.com/a/',
 ];
+
+const SUPPORTED_GRANT_TYPES = new Set(['authorization_code', 'refresh_token']);
+const SUPPORTED_AUTH_METHODS = new Set<OAuthTokenAuthMethod>([
+  'none',
+  'client_secret_post',
+  'client_secret_basic',
+]);
 
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
 const OAUTH_DEVICE_NAME = 'Gemini OAuth';
@@ -88,27 +113,315 @@ export function isAllowedRedirectUri(uri: string, extraPrefixes: string[] = []):
   return false;
 }
 
-export function verifyOAuthClientId(clientId: string | undefined, config: AppConfig): boolean {
-  if (!config.oauthClientId || !config.oauthClientSecret || !clientId) {
+export function validateRedirectUriFormat(uri: string): boolean {
+  if (!uri || uri.trim() !== uri) {
     return false;
   }
-  return constantTimeEqualString(clientId, config.oauthClientId);
+  if (uri.includes('#')) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(uri);
+  } catch {
+    return false;
+  }
+  if (parsed.hash || parsed.username || parsed.password) {
+    return false;
+  }
+  if (parsed.protocol === 'https:') {
+    return true;
+  }
+  if (
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '[::1]')
+  ) {
+    return true;
+  }
+  return false;
 }
 
-export function verifyOAuthClientCredentials(
-  clientId: string | undefined,
-  clientSecret: string | undefined,
+export function validateResourceParam(
+  resource: string | undefined,
+  baseUrl: string,
+): string | undefined {
+  if (!resource || resource.trim() === '') {
+    return undefined;
+  }
+  const trimmed = resource.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new OAuthError(400, 'invalid_request', 'Invalid resource URI');
+  }
+  if (parsed.hash || parsed.username || parsed.password) {
+    throw new OAuthError(400, 'invalid_request', 'Invalid resource URI');
+  }
+  if (trimmed !== baseUrl && !trimmed.startsWith(`${baseUrl}/`)) {
+    throw new OAuthError(400, 'invalid_request', 'resource must belong to this server');
+  }
+  return trimmed;
+}
+
+function validateOptionalHttpUrl(value: unknown, field: string, maxLen = 500): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new OAuthError(400, 'invalid_client_metadata', `${field} must be a string`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (trimmed.length > maxLen) {
+    throw new OAuthError(400, 'invalid_client_metadata', `${field} exceeds max length ${maxLen}`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new OAuthError(400, 'invalid_client_metadata', `${field} must be a valid URL`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new OAuthError(400, 'invalid_client_metadata', `${field} must use http or https scheme`);
+  }
+  return trimmed;
+}
+
+function validateOptionalString(value: unknown, field: string, maxLen: number): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new OAuthError(400, 'invalid_client_metadata', `${field} must be a string`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length > maxLen) {
+    throw new OAuthError(400, 'invalid_client_metadata', `${field} exceeds max length ${maxLen}`);
+  }
+  return trimmed || undefined;
+}
+
+export interface DcrRegistrationResponse {
+  client_id: string;
+  client_id_issued_at: number;
+  client_secret?: string;
+  client_secret_expires_at?: number;
+  redirect_uris: string[];
+  grant_types: string[];
+  response_types: string[];
+  token_endpoint_auth_method: OAuthTokenAuthMethod;
+  client_name?: string;
+  client_uri?: string;
+  logo_uri?: string;
+  scope?: string;
+}
+
+export async function registerOAuthClient(
+  db: DbClient,
+  rawBody: unknown,
+): Promise<DcrRegistrationResponse> {
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    throw new OAuthError(400, 'invalid_client_metadata', 'Request body must be a JSON object');
+  }
+  const body = rawBody as Record<string, unknown>;
+
+  const redirectUrisRaw = body['redirect_uris'];
+  if (!Array.isArray(redirectUrisRaw) || redirectUrisRaw.length === 0 || redirectUrisRaw.length > 20) {
+    throw new OAuthError(
+      400,
+      'invalid_redirect_uri',
+      'redirect_uris must be a non-empty array of strings (max 20)',
+    );
+  }
+  const redirectUris: string[] = [];
+  for (const item of redirectUrisRaw) {
+    if (typeof item !== 'string' || !validateRedirectUriFormat(item)) {
+      throw new OAuthError(
+        400,
+        'invalid_redirect_uri',
+        'Each redirect_uri must be a valid https:// URL (or http://localhost / http://127.0.0.1) without fragments',
+      );
+    }
+    redirectUris.push(item);
+  }
+
+  let authMethod: OAuthTokenAuthMethod = 'none';
+  if (body['token_endpoint_auth_method'] !== undefined) {
+    const rawMethod = body['token_endpoint_auth_method'];
+    if (typeof rawMethod !== 'string' || !SUPPORTED_AUTH_METHODS.has(rawMethod as OAuthTokenAuthMethod)) {
+      throw new OAuthError(
+        400,
+        'invalid_client_metadata',
+        'token_endpoint_auth_method must be one of: none, client_secret_post, client_secret_basic',
+      );
+    }
+    authMethod = rawMethod as OAuthTokenAuthMethod;
+  }
+
+  let grantTypes = ['authorization_code', 'refresh_token'];
+  if (body['grant_types'] !== undefined) {
+    if (!Array.isArray(body['grant_types']) || body['grant_types'].length === 0) {
+      throw new OAuthError(400, 'invalid_client_metadata', 'grant_types must be a non-empty array');
+    }
+    const parsed: string[] = [];
+    for (const g of body['grant_types']) {
+      if (typeof g !== 'string' || !SUPPORTED_GRANT_TYPES.has(g)) {
+        throw new OAuthError(400, 'invalid_client_metadata', `Unsupported grant_type: ${String(g)}`);
+      }
+      if (!parsed.includes(g)) {
+        parsed.push(g);
+      }
+    }
+    if (!parsed.includes('authorization_code')) {
+      throw new OAuthError(400, 'invalid_client_metadata', 'grant_types must include authorization_code');
+    }
+    grantTypes = parsed;
+  }
+
+  let responseTypes = ['code'];
+  if (body['response_types'] !== undefined) {
+    if (!Array.isArray(body['response_types']) || body['response_types'].length === 0) {
+      throw new OAuthError(400, 'invalid_client_metadata', 'response_types must be a non-empty array');
+    }
+    const parsed: string[] = [];
+    for (const r of body['response_types']) {
+      if (r !== 'code') {
+        throw new OAuthError(400, 'invalid_client_metadata', `Unsupported response_type: ${String(r)}`);
+      }
+      if (!parsed.includes(r)) {
+        parsed.push(r);
+      }
+    }
+    if (!parsed.includes('code')) {
+      throw new OAuthError(400, 'invalid_client_metadata', 'response_types must include code');
+    }
+    responseTypes = parsed;
+  }
+
+  const clientName = validateOptionalString(body['client_name'], 'client_name', 200);
+  const clientUri = validateOptionalHttpUrl(body['client_uri'], 'client_uri', 500);
+  const logoUri = validateOptionalHttpUrl(body['logo_uri'], 'logo_uri', 500);
+  const scope = validateOptionalString(body['scope'], 'scope', 500);
+
+  const clientId = generateOpaqueToken('dcr_', 18);
+  const clientSecret = authMethod === 'none' ? undefined : generateOpaqueToken('dcs_', 32);
+  const clientSecretHash = clientSecret ? await sha256Hex(clientSecret) : null;
+  const createdAt = nowUtcIso();
+  const issuedAtUnix = Math.floor(Date.now() / 1000);
+
+  await db.insert(oauthClients).values({
+    clientId,
+    clientSecretHash,
+    clientName: clientName ?? null,
+    clientUri: clientUri ?? null,
+    logoUri: logoUri ?? null,
+    redirectUris: JSON.stringify(redirectUris),
+    grantTypes: JSON.stringify(grantTypes),
+    responseTypes: JSON.stringify(responseTypes),
+    tokenEndpointAuthMethod: authMethod,
+    scope: scope ?? null,
+    createdAt,
+    lastUsedAt: null,
+  });
+
+  const response: DcrRegistrationResponse = {
+    client_id: clientId,
+    client_id_issued_at: issuedAtUnix,
+    redirect_uris: redirectUris,
+    grant_types: grantTypes,
+    response_types: responseTypes,
+    token_endpoint_auth_method: authMethod,
+  };
+  if (clientSecret) {
+    response.client_secret = clientSecret;
+    response.client_secret_expires_at = 0;
+  }
+  if (clientName) response.client_name = clientName;
+  if (clientUri) response.client_uri = clientUri;
+  if (logoUri) response.logo_uri = logoUri;
+  if (scope) response.scope = scope;
+
+  return response;
+}
+
+export async function resolveOAuthClient(
+  db: DbClient,
   config: AppConfig,
-): boolean {
-  if (!config.oauthClientId || !config.oauthClientSecret) {
-    return false;
+  clientId: string | undefined,
+  logger?: Logger,
+): Promise<ResolvedOAuthClient> {
+  if (!clientId || !clientId.trim()) {
+    throw new OAuthError(400, 'invalid_client', 'Missing client_id');
   }
-  if (clientId === undefined || clientSecret === undefined) {
-    return false;
+
+  // 1. Static client (backwards compatible)
+  if (
+    config.oauthClientId &&
+    config.oauthClientSecret &&
+    constantTimeEqualString(clientId, config.oauthClientId)
+  ) {
+    return {
+      type: 'static',
+      clientId: config.oauthClientId,
+      redirectUris: [],
+      tokenEndpointAuthMethod: 'client_secret_both',
+    };
   }
-  const idOk = constantTimeEqualString(clientId, config.oauthClientId);
-  const secretOk = constantTimeEqualString(clientSecret, config.oauthClientSecret);
-  return idOk && secretOk;
+
+  // 2. CIMD (Client ID Metadata Document URL)
+  if (isCimdClientId(clientId, config)) {
+    const meta = await resolveCimdClient(db, config, clientId, logger);
+    return {
+      type: 'cimd',
+      clientId: meta.clientId,
+      clientName: meta.clientName,
+      clientUri: meta.clientUri,
+      logoUri: meta.logoUri,
+      redirectUris: meta.redirectUris,
+      tokenEndpointAuthMethod: 'none',
+    };
+  }
+
+  // 3. DCR (Dynamic Client Registration stored in oauth_clients)
+  const [row] = await db
+    .select()
+    .from(oauthClients)
+    .where(eq(oauthClients.clientId, clientId))
+    .limit(1);
+
+  if (!row) {
+    throw new OAuthError(400, 'invalid_client', 'Invalid or unknown client_id');
+  }
+
+  let redirectUris: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(row.redirectUris);
+    if (Array.isArray(parsed)) {
+      redirectUris = parsed.filter((u): u is string => typeof u === 'string');
+    }
+  } catch {
+    redirectUris = [];
+  }
+
+  const method = SUPPORTED_AUTH_METHODS.has(row.tokenEndpointAuthMethod as OAuthTokenAuthMethod)
+    ? (row.tokenEndpointAuthMethod as OAuthTokenAuthMethod)
+    : 'none';
+
+  return {
+    type: 'dcr',
+    clientId: row.clientId,
+    clientName: row.clientName ?? undefined,
+    clientUri: row.clientUri ?? undefined,
+    logoUri: row.logoUri ?? undefined,
+    redirectUris,
+    tokenEndpointAuthMethod: method,
+    clientSecretHash: row.clientSecretHash,
+  };
 }
 
 function tryDecodeUriComponent(value: string): string {
@@ -119,13 +432,29 @@ function tryDecodeUriComponent(value: string): string {
   }
 }
 
-export function authenticateOAuthClient(
+export interface AuthenticatedOAuthClient {
+  client: ResolvedOAuthClient;
+  clientAuthMethod: OAuthTokenAuthMethod;
+  hasBasicAuth: boolean;
+}
+
+export async function authenticateOAuthClient(
+  db: DbClient,
   authHeader: string | undefined,
   body: Record<string, string | undefined>,
   config: AppConfig,
-): string {
-  if (authHeader && authHeader.startsWith('Basic ')) {
-    const encoded = authHeader.slice('Basic '.length).trim();
+  logger?: Logger,
+): Promise<AuthenticatedOAuthClient> {
+  const hasBasicAuth = Boolean(authHeader && authHeader.startsWith('Basic '));
+
+  let rawId: string | undefined;
+  let decodedId: string | undefined;
+  let rawSecret: string | undefined;
+  let decodedSecret: string | undefined;
+  let method: OAuthTokenAuthMethod;
+
+  if (hasBasicAuth) {
+    const encoded = authHeader!.slice('Basic '.length).trim();
     let decoded: string;
     try {
       decoded = atob(encoded);
@@ -136,49 +465,131 @@ export function authenticateOAuthClient(
     if (colonIdx === -1) {
       throw new OAuthError(401, 'invalid_client', 'Malformed Basic authorization credentials');
     }
-    const rawId = decoded.slice(0, colonIdx);
-    const rawSecret = decoded.slice(colonIdx + 1);
-    const decodedId = tryDecodeUriComponent(rawId);
-    const decodedSecret = tryDecodeUriComponent(rawSecret);
+    rawId = decoded.slice(0, colonIdx);
+    rawSecret = decoded.slice(colonIdx + 1);
+    decodedId = tryDecodeUriComponent(rawId);
+    decodedSecret = tryDecodeUriComponent(rawSecret);
+    method = 'client_secret_basic';
+  } else {
+    rawId = body['client_id'];
+    decodedId = rawId;
+    rawSecret = body['client_secret'];
+    decodedSecret = rawSecret;
+    method = rawSecret !== undefined && rawSecret !== '' ? 'client_secret_post' : 'none';
+  }
 
-    const rawValid = verifyOAuthClientCredentials(rawId, rawSecret, config);
-    const decodedValid = verifyOAuthClientCredentials(decodedId, decodedSecret, config);
-    if (!rawValid && !decodedValid) {
+  if (!rawId && !decodedId) {
+    throw new OAuthError(401, 'invalid_client', 'Missing client_id');
+  }
+
+  // Try resolving rawId first, then URL-decoded ID for Basic auth (RFC 6749 §2.3.1)
+  let client: ResolvedOAuthClient;
+  let matchedId = rawId!;
+  try {
+    client = await resolveOAuthClient(db, config, rawId, logger);
+  } catch (rawErr) {
+    if (hasBasicAuth && decodedId && decodedId !== rawId) {
+      try {
+        client = await resolveOAuthClient(db, config, decodedId, logger);
+        matchedId = decodedId;
+      } catch (decodedErr) {
+        if (decodedErr instanceof OAuthError) {
+          throw new OAuthError(401, 'invalid_client', decodedErr.errorDescription);
+        }
+        throw decodedErr;
+      }
+    } else {
+      if (rawErr instanceof OAuthError) {
+        throw new OAuthError(401, 'invalid_client', rawErr.errorDescription);
+      }
+      throw rawErr;
+    }
+  }
+
+  if (hasBasicAuth && body['client_id'] !== undefined && body['client_id'] !== '') {
+    if (!constantTimeEqualString(body['client_id'], matchedId)) {
+      throw new OAuthError(401, 'invalid_client', 'Mismatched client_id in request body');
+    }
+  }
+
+  // Public clients (CIMD and DCR with token_endpoint_auth_method='none')
+  if (client.tokenEndpointAuthMethod === 'none') {
+    if (hasBasicAuth) {
+      throw new OAuthError(401, 'invalid_client', 'Public client must not use Basic authentication');
+    }
+    if (client.type === 'dcr') {
+      await db
+        .update(oauthClients)
+        .set({ lastUsedAt: nowUtcIso() })
+        .where(eq(oauthClients.clientId, client.clientId))
+        .catch(() => {});
+    }
+    return { client, clientAuthMethod: 'none', hasBasicAuth: false };
+  }
+
+  // Confidential clients require client_secret
+  if (rawSecret === undefined || rawSecret === '') {
+    throw new OAuthError(401, 'invalid_client', 'Missing client_secret');
+  }
+
+  if (client.type === 'static') {
+    const expectedSecret = config.oauthClientSecret;
+    if (!expectedSecret) {
+      throw new OAuthError(401, 'invalid_client', 'Static OAuth client is not configured');
+    }
+    const rawOk = constantTimeEqualString(rawSecret, expectedSecret);
+    const decodedOk =
+      decodedSecret !== undefined && constantTimeEqualString(decodedSecret, expectedSecret);
+    if (!rawOk && !decodedOk) {
       throw new OAuthError(401, 'invalid_client', 'Invalid client credentials');
     }
-
-    const authenticatedId = rawValid ? rawId : decodedId;
-    if (body['client_id'] !== undefined && body['client_id'] !== '') {
-      if (!constantTimeEqualString(body['client_id'], authenticatedId)) {
-        throw new OAuthError(401, 'invalid_client', 'Mismatched client_id in request body');
-      }
-    }
-    return authenticatedId;
+    return { client, clientAuthMethod: method, hasBasicAuth };
   }
 
-  const bodyClientId = body['client_id'];
-  const bodyClientSecret = body['client_secret'];
-  if (!verifyOAuthClientCredentials(bodyClientId, bodyClientSecret, config)) {
+  // Confidential DCR client
+  if (!client.clientSecretHash) {
+    throw new OAuthError(401, 'invalid_client', 'Client secret is not configured');
+  }
+  const rawHash = await sha256Hex(rawSecret);
+  const rawOk = constantTimeEqualString(rawHash, client.clientSecretHash);
+  let decodedOk = false;
+  if (!rawOk && decodedSecret !== undefined && decodedSecret !== rawSecret) {
+    const decodedHash = await sha256Hex(decodedSecret);
+    decodedOk = constantTimeEqualString(decodedHash, client.clientSecretHash);
+  }
+  if (!rawOk && !decodedOk) {
     throw new OAuthError(401, 'invalid_client', 'Invalid client credentials');
   }
-  return bodyClientId!;
+
+  await db
+    .update(oauthClients)
+    .set({ lastUsedAt: nowUtcIso() })
+    .where(eq(oauthClients.clientId, client.clientId))
+    .catch(() => {});
+
+  return { client, clientAuthMethod: method, hasBasicAuth };
 }
 
 export interface ValidatedAuthorizeRequest {
   responseType: 'code';
   clientId: string;
+  client: ResolvedOAuthClient;
   redirectUri: string;
   state?: string;
   codeChallenge: string;
   codeChallengeMethod: 'S256';
   scope: string;
+  resource?: string;
 }
 
-export function validateAuthorizeRequest(
+export async function validateAuthorizeRequest(
+  db: DbClient,
   params: Record<string, string | undefined>,
   config: AppConfig,
+  baseUrl: string,
   options?: { requireResponseType?: boolean },
-): ValidatedAuthorizeRequest {
+  logger?: Logger,
+): Promise<ValidatedAuthorizeRequest> {
   const requireResponseType = options?.requireResponseType ?? true;
   const responseTypeRaw = params['response_type'];
   const responseType =
@@ -189,13 +600,21 @@ export function validateAuthorizeRequest(
   const codeChallengeMethod = params['code_challenge_method'];
   const scopeRaw = params['scope'];
   const state = params['state'];
+  const resourceRaw = params['resource'];
 
-  if (!verifyOAuthClientId(clientId, config)) {
-    throw new OAuthError(400, 'invalid_client', 'Invalid or unconfigured client_id');
+  const client = await resolveOAuthClient(db, config, clientId, logger);
+
+  if (!redirectUri) {
+    throw new OAuthError(400, 'invalid_request', 'Missing redirect_uri');
   }
-  if (!redirectUri || !isAllowedRedirectUri(redirectUri, config.oauthAllowedRedirectPrefixes)) {
-    throw new OAuthError(400, 'invalid_request', 'Invalid or disallowed redirect_uri');
+  if (client.type === 'static') {
+    if (!isAllowedRedirectUri(redirectUri, config.oauthAllowedRedirectPrefixes)) {
+      throw new OAuthError(400, 'invalid_request', 'Invalid or disallowed redirect_uri');
+    }
+  } else if (!client.redirectUris.includes(redirectUri)) {
+    throw new OAuthError(400, 'invalid_request', 'redirect_uri does not match registered client redirect_uris');
   }
+
   if (responseType !== 'code') {
     throw new OAuthError(400, 'invalid_request', 'response_type must be "code"');
   }
@@ -206,14 +625,18 @@ export function validateAuthorizeRequest(
     throw new OAuthError(400, 'invalid_request', 'code_challenge_method must be "S256"');
   }
 
+  const resource = validateResourceParam(resourceRaw, baseUrl);
+
   return {
     responseType: 'code',
-    clientId: clientId!,
+    clientId: client.clientId,
+    client,
     redirectUri,
     state: state !== undefined && state !== '' ? state : undefined,
     codeChallenge: codeChallenge.trim(),
     codeChallengeMethod: 'S256',
     scope: scopeRaw?.trim() || 'mcp',
+    resource,
   };
 }
 
@@ -237,6 +660,7 @@ export async function createAuthorizationCode(
     codeChallenge: string;
     codeChallengeMethod: 'S256';
     scope: string;
+    resource?: string;
   },
 ): Promise<string> {
   const rawCode = generateOpaqueToken();
@@ -252,6 +676,7 @@ export async function createAuthorizationCode(
     codeChallenge: input.codeChallenge,
     codeChallengeMethod: input.codeChallengeMethod,
     scope: input.scope || 'mcp',
+    resource: input.resource ?? null,
     expiresAt,
     usedAt: null,
     createdAt: now,
@@ -276,6 +701,7 @@ export async function exchangeAuthorizationCode(
     code?: string;
     redirectUri?: string;
     codeVerifier?: string;
+    resource?: string;
   },
 ): Promise<OAuthTokenResponse> {
   if (!input.code || !input.redirectUri || !input.codeVerifier) {
@@ -304,6 +730,9 @@ export async function exchangeAuthorizationCode(
   }
   if (!constantTimeEqualString(record.redirectUri, input.redirectUri)) {
     throw new OAuthError(400, 'invalid_grant', 'redirect_uri does not match authorization request');
+  }
+  if (record.resource && input.resource && !constantTimeEqualString(record.resource, input.resource)) {
+    throw new OAuthError(400, 'invalid_grant', 'resource does not match authorization request');
   }
   if (record.codeChallengeMethod !== 'S256') {
     throw new OAuthError(400, 'invalid_grant', 'Unsupported code_challenge_method');
@@ -340,8 +769,9 @@ export async function exchangeAuthorizationCode(
     throw new OAuthError(400, 'invalid_grant', 'User no longer exists');
   }
 
+  const audience = record.resource ?? input.resource ?? undefined;
   const { token: accessToken, expiresIn } = await signAccessToken(
-    { userId: user.id, email: user.email },
+    { userId: user.id, email: user.email, audience },
     config,
   );
 
@@ -372,7 +802,7 @@ export async function exchangeAuthorizationCode(
 export async function refreshOAuthToken(
   db: DbClient,
   config: AppConfig,
-  input: { refreshToken?: string },
+  input: { refreshToken?: string; resource?: string; scope?: string },
 ): Promise<OAuthTokenResponse> {
   if (!input.refreshToken) {
     throw new OAuthError(400, 'invalid_request', 'Missing refresh_token');
@@ -402,7 +832,7 @@ export async function refreshOAuthToken(
   }
 
   const { token: accessToken, expiresIn } = await signAccessToken(
-    { userId: user.id, email: user.email },
+    { userId: user.id, email: user.email, audience: input.resource },
     config,
   );
 
@@ -418,7 +848,7 @@ export async function refreshOAuthToken(
     token_type: 'Bearer',
     expires_in: expiresIn,
     refresh_token: input.refreshToken,
-    scope: 'mcp',
+    scope: input.scope?.trim() || 'mcp',
   };
 }
 

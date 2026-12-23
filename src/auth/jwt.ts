@@ -22,16 +22,19 @@ function getSecretKey(config: AppConfig): Uint8Array {
 }
 
 export async function signAccessToken(
-  input: { userId: string; email: string },
+  input: { userId: string; email: string; audience?: string },
   config: AppConfig,
 ): Promise<{ token: string; expiresIn: number }> {
   const expiresIn = config.jwtAccessTtlSec;
-  const token = await new SignJWT({ email: input.email, typ: 'access' })
+  const jwt = new SignJWT({ email: input.email, typ: 'access' })
     .setProtectedHeader({ alg: 'HS256' })
     .setSubject(input.userId)
     .setIssuedAt()
-    .setExpirationTime(`${expiresIn}s`)
-    .sign(getSecretKey(config));
+    .setExpirationTime(`${expiresIn}s`);
+  if (input.audience) {
+    jwt.setAudience(input.audience);
+  }
+  const token = await jwt.sign(getSecretKey(config));
   return { token, expiresIn };
 }
 

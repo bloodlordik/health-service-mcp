@@ -105,14 +105,15 @@ describe('OAuth 2.1 Authorization Server (Gemini App MCP)', () => {
         issuer: PUBLIC_BASE_URL,
         authorization_endpoint: `${PUBLIC_BASE_URL}/oauth/authorize`,
         token_endpoint: `${PUBLIC_BASE_URL}/oauth/token`,
+        registration_endpoint: `${PUBLIC_BASE_URL}/oauth/register`,
         revocation_endpoint: `${PUBLIC_BASE_URL}/oauth/revoke`,
+        client_id_metadata_document_supported: true,
         response_types_supported: ['code'],
         grant_types_supported: ['authorization_code', 'refresh_token'],
         code_challenge_methods_supported: ['S256'],
-        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+        token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
         scopes_supported: ['mcp'],
       });
-      expect(asJson['registration_endpoint']).toBeUndefined();
     } finally {
       ctx.close();
     }

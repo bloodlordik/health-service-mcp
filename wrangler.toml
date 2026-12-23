@@ -8,10 +8,12 @@ JWT_ACCESS_TTL_SEC = "3600"
 JWT_REFRESH_TTL_SEC = "2592000"
 ALLOW_REGISTRATION = "true"
 CORS_ORIGINS = "*"
+LOG_LEVEL = "info"
 # OAuth 2.1 (Gemini App MCP integration):
  PUBLIC_BASE_URL = "https://health-service-mcp.octavo8072025.workers.dev/"
  OAUTH_CLIENT_ID = "gemini-health-hub"
  OAUTH_ALLOWED_REDIRECT_PREFIXES = ""
+# CIMD_ALLOWED_HOSTS = ""
 # Store secret via: wrangler secret put OAUTH_CLIENT_SECRET
 
 [[d1_databases]]

@@ -58,6 +58,28 @@ export const apiTokens = sqliteTable(
   (table) => [index('idx_api_tokens_user_id').on(table.userId)],
 );
 
+export const oauthClients = sqliteTable('oauth_clients', {
+  clientId: text('client_id').primaryKey(),
+  clientSecretHash: text('client_secret_hash'),
+  clientName: text('client_name'),
+  clientUri: text('client_uri'),
+  logoUri: text('logo_uri'),
+  redirectUris: text('redirect_uris').notNull(),
+  grantTypes: text('grant_types').notNull().default('["authorization_code","refresh_token"]'),
+  responseTypes: text('response_types').notNull().default('["code"]'),
+  tokenEndpointAuthMethod: text('token_endpoint_auth_method').notNull().default('none'),
+  scope: text('scope'),
+  createdAt: text('created_at').notNull(),
+  lastUsedAt: text('last_used_at'),
+});
+
+export const oauthCimdCache = sqliteTable('oauth_cimd_cache', {
+  clientId: text('client_id').primaryKey(),
+  metadataJson: text('metadata_json').notNull(),
+  expiresAt: text('expires_at').notNull(),
+  fetchedAt: text('fetched_at').notNull(),
+});
+
 export const oauthAuthorizationCodes = sqliteTable(
   'oauth_authorization_codes',
   {
@@ -70,6 +92,7 @@ export const oauthAuthorizationCodes = sqliteTable(
     codeChallenge: text('code_challenge').notNull(),
     codeChallengeMethod: text('code_challenge_method').notNull().default('S256'),
     scope: text('scope').notNull().default('mcp'),
+    resource: text('resource'),
     expiresAt: text('expires_at').notNull(),
     usedAt: text('used_at'),
     createdAt: text('created_at').notNull(),

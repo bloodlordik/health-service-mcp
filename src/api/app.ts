@@ -5,9 +5,11 @@ import { HTTPException } from 'hono/http-exception';
 import { authMiddleware, requireScope } from '../auth/middleware.js';
 import { resolvePublicBaseUrl } from '../auth/oauth.service.js';
 import { AppError } from '../core/errors.js';
+import { createLogger } from '../core/logger.js';
 import type { AppBindings } from '../core/types.js';
 import { checkDbHealth } from '../db/client.js';
 import { mcpHandler } from '../mcp/handler.js';
+import { requestLoggerMiddleware } from './middleware/request-logger.js';
 import { createActivityRoutes } from './routes/activity.routes.js';
 import { createAnalyticsRoutes } from './routes/analytics.routes.js';
 import { createAuthRoutes } from './routes/auth.routes.js';
@@ -38,6 +40,9 @@ export function createApp(): OpenAPIHono<AppBindings> {
     },
   });
 
+  // Structured JSON request logger & X-Request-Id propagation
+  app.use('*', requestLoggerMiddleware);
+
   // Dynamic CORS based on injected AppConfig
   app.use('*', async (c, next) => {
     const origins = c.get('config').corsOrigins;
@@ -45,7 +50,7 @@ export function createApp(): OpenAPIHono<AppBindings> {
       origin: origins.includes('*') ? '*' : origins,
       allowHeaders: ['Content-Type', 'Authorization', 'mcp-session-id', 'Last-Event-ID'],
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      exposeHeaders: ['mcp-session-id', 'WWW-Authenticate'],
+      exposeHeaders: ['mcp-session-id', 'WWW-Authenticate', 'X-Request-Id'],
     });
     return handler(c, next);
   });
@@ -84,7 +89,12 @@ export function createApp(): OpenAPIHono<AppBindings> {
       );
     }
 
-    console.error('Unhandled error:', err);
+    const logger = c.get('logger') ?? createLogger({ level: 'error', requestId: c.get('requestId') });
+    logger.error('http.unhandled_error', {
+      path: c.req.path,
+      method: c.req.method,
+      error: err instanceof Error ? err.message : String(err),
+    });
     return c.json(
       {
         error: {
