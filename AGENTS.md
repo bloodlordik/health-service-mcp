@@ -62,7 +62,7 @@ health-service-mcp/
     auth/
       crypto.ts              # PBKDF2-SHA256 (100_000 итераций), constant-time сравнение, SHA-256, генерация hh_live_ токенов
       jwt.ts                 # Выпуск/проверка HS256 access и refresh JWT через jose
-      middleware.ts          # authMiddleware (Bearer JWT и hh_live_), requireScope(), getAuthUserId()
+      middleware.ts          # authMiddleware, requireScope(), requireJwtSession, requireRestMethodScope, getAuthUserId()
     services/                # Вся бизнес-логика (не зависит от HTTP, MCP и runtime)
       auth.service.ts        # Регистрация, логин, refresh с ротацией, logout, профиль, API-токены
       meals.service.ts       # CRUD meals + meal_items, автопересчёт total_*, изоляция по userId
@@ -75,8 +75,10 @@ health-service-mcp/
       sync.service.ts        # Пакетный sync/batch и RFC 4180 парсеры Health Connect CSV
       analytics.service.ts   # daily-series, summary (тренды, энергобаланс, compare_previous_period), nutrition и lab analytics
     api/
-      app.ts                 # Сборка OpenAPIHono, CORS, error handler, /health, /openapi.json, /docs, /api/v1/*, /mcp
+      app.ts                 # Сборка OpenAPIHono, CORS, error handler, / и /tokens (Web UI), /health, /openapi.json, /docs, /api/v1/*, /mcp
       schemas.ts             # Общие Zod/OpenAPI схемы запросов и ответов (в т.ч. явные DTO-схемы)
+      ui/
+        tokens-page.ts       # Встроенный Web UI (логин/регистрация, управление API/MCP-токенами, сниппеты)
       routes/
         auth.routes.ts
         meals.routes.ts
@@ -199,8 +201,8 @@ npm run deploy:worker
 
 ### 5.2. Безопасность и изоляция данных
 - **Каждый запрос к БД с пользовательскими данными обязан фильтровать по `userId`** (и проверять владение записью при `GET /:id`, `PATCH /:id`, `DELETE /:id`, возвращая `404`, если запись принадлежит другому пользователю).
-- Защищайте все новые REST-маршруты через `authMiddleware` и берите `userId` только через `getAuthUserId(c)`. Для MCP-маршрутов обязательно сохраняйте `requireScope('mcp')`.
-- Никогда не возвращайте и не логируйте `passwordHash`, `tokenHash` или сырые секреты. Сырой API-токен `hh_live_...` возвращается только один раз при создании.
+- Защищайте все новые REST-маршруты через `authMiddleware` и `requireRestMethodScope` (для `GET` требуется `read`, для `POST`/`PATCH`/`DELETE` — `write`), берите `userId` только через `getAuthUserId(c)`. Управление `/api/v1/auth/tokens*` защищено `requireJwtSession` (API-токены получают `403`). Для MCP-маршрутов обязательно сохраняйте `requireScope('mcp')`; мутирующие MCP-инструменты регистрируются только при наличии скоупа `write`.
+- Никогда не возвращайте и не логируйте `passwordHash`, `tokenHash` или сырые секреты. В БД хранится только `token_prefix` (первые 16 символов), а сырой API-токен `hh_live_...` возвращается только один раз при создании или ротации (`POST /tokens/:id/rotate`).
 
 ### 5.3. База данных и миграции
 1. Измените схему в `src/db/schema.ts` (идентификаторы `TEXT` UUID, временные метки ISO 8601 UTC `TEXT`, локальные даты `YYYY-MM-DD` `TEXT`, внешние ключи на `users.id` с `onDelete: 'cascade'`, индексы по `(user_id, <date_col>)`).

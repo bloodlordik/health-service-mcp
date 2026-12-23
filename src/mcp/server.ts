@@ -1,4 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { AuthScope } from '../core/types.js';
 import type { DbClient } from '../db/client.js';
 import { getHealthSummary } from '../services/analytics.service.js';
 import { getUserProfile } from '../services/auth.service.js';
@@ -11,16 +12,22 @@ import { registerHealthTools } from './tools/health.tools.js';
 import { registerLabTools } from './tools/labs.tools.js';
 import { registerMealTools } from './tools/meals.tools.js';
 
-export function createHealthMcpServer(db: DbClient, userId: string): McpServer {
+export function createHealthMcpServer(
+  db: DbClient,
+  userId: string,
+  scopes: AuthScope[] = ['read', 'write', 'mcp'],
+): McpServer {
   const server = new McpServer({
     name: 'health-hub-mcp',
     version: '1.0.0',
   });
 
-  // Register all 15 tools
-  registerMealTools(server, db, userId);
-  registerHealthTools(server, db, userId);
-  registerLabTools(server, db, userId);
+  const canWrite = scopes.includes('write');
+
+  // Register tools (mutating tools require 'write' scope)
+  registerMealTools(server, db, userId, canWrite);
+  registerHealthTools(server, db, userId, canWrite);
+  registerLabTools(server, db, userId, canWrite);
   registerAnalyticsTools(server, db, userId);
 
   // Register all 4 resources

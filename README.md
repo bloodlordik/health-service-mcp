@@ -32,6 +32,7 @@ curl http://localhost:8787/health
 ```
 
 Interactive OpenAPI docs: `http://localhost:8787/docs`
+Built-in API & MCP Token Manager UI: `http://localhost:8787/` (or `/tokens`)
 
 ### 2. Cloudflare Workers (Local & Deploy)
 
@@ -86,16 +87,47 @@ curl -X POST http://localhost:8787/api/v1/auth/register \
   }'
 ```
 
-### Create a Long-Lived API Token (for MCP or Mobile Sync)
+### Manage Long-Lived API & MCP Tokens
+
+You can manage tokens via the **built-in Web UI** at `http://localhost:8787/` (or `/tokens`), or via REST API using a **JWT login session** (API tokens themselves receive `403 Forbidden` on `/api/v1/auth/tokens*`).
+
+Available scopes:
+- `read` — read access on REST API (`GET`)
+- `write` — write access on REST API (`POST`/`PATCH`/`DELETE`) and mutating MCP tools
+- `mcp` — access to `/mcp` (read-only tools/resources without `write`, all 15 tools with `write`)
 
 ```bash
+# Create a token (supports expires_in_days, expires_at ISO timestamp, or omit for no expiry)
 curl -X POST http://localhost:8787/api/v1/auth/tokens \
   -H "Authorization: Bearer <ACCESS_TOKEN>" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Claude Desktop",
-    "scopes": ["read", "write", "mcp"]
+    "scopes": ["read", "write", "mcp"],
+    "expires_in_days": 90
   }'
+
+# List tokens (optional filter: ?status=all|active|revoked|expired)
+curl "http://localhost:8787/api/v1/auth/tokens?status=active" \
+  -H "Authorization: Bearer <ACCESS_TOKEN>"
+
+# Update name / scopes
+curl -X PATCH http://localhost:8787/api/v1/auth/tokens/<TOKEN_ID> \
+  -H "Authorization: Bearer <ACCESS_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{ "name": "Cursor Read-Only", "scopes": ["mcp"] }'
+
+# Rotate (issues a replacement hh_live_ token and revokes the old one)
+curl -X POST http://localhost:8787/api/v1/auth/tokens/<TOKEN_ID>/rotate \
+  -H "Authorization: Bearer <ACCESS_TOKEN>"
+
+# Soft-revoke (keeps record in history with status="revoked")
+curl -X POST http://localhost:8787/api/v1/auth/tokens/<TOKEN_ID>/revoke \
+  -H "Authorization: Bearer <ACCESS_TOKEN>"
+
+# Permanently delete from database
+curl -X DELETE http://localhost:8787/api/v1/auth/tokens/<TOKEN_ID> \
+  -H "Authorization: Bearer <ACCESS_TOKEN>"
 ```
 
 ### Log a Meal

@@ -96,6 +96,24 @@ export function requireScope(scope: AuthScope) {
   });
 }
 
+export const requireJwtSession = createMiddleware<AppBindings>(async (c, next) => {
+  if (c.get('authType') !== 'jwt') {
+    throw new ForbiddenError('Token management requires a user login session (JWT)');
+  }
+  await next();
+});
+
+export const requireRestMethodScope = createMiddleware<AppBindings>(async (c, next) => {
+  const method = c.req.method.toUpperCase();
+  const requiredScope: AuthScope =
+    method === 'GET' || method === 'HEAD' || method === 'OPTIONS' ? 'read' : 'write';
+  const scopes = c.get('scopes') ?? [];
+  if (!scopes.includes(requiredScope)) {
+    throw new ForbiddenError(`Token missing required scope: "${requiredScope}"`);
+  }
+  await next();
+});
+
 export function getAuthUserId(c: { get: (key: 'userId') => string | undefined }): string {
   const userId = c.get('userId');
   if (!userId) {

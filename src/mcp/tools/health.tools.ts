@@ -18,9 +18,15 @@ import { listDailyNutrition } from '../../services/nutrition.service.js';
 import { listSleepSessions, upsertSleepSessions } from '../../services/sleep.service.js';
 import { mcpErrorResponse, mcpJsonResponse } from '../format.js';
 
-export function registerHealthTools(server: McpServer, db: DbClient, userId: string): void {
-  server.tool(
-    'log_body_measurement',
+export function registerHealthTools(
+  server: McpServer,
+  db: DbClient,
+  userId: string,
+  canWrite = true,
+): void {
+  if (canWrite) {
+    server.tool(
+      'log_body_measurement',
     'Record body weight, body fat percentage, height, or muscle/bone mass.',
     {
       measured_at: z.string().optional().describe('ISO 8601 timestamp (defaults to now)'),
@@ -170,6 +176,7 @@ export function registerHealthTools(server: McpServer, db: DbClient, userId: str
       }
     },
   );
+  }
 
   server.tool(
     'get_health_period',

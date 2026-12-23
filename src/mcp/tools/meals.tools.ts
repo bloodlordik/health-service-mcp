@@ -33,9 +33,15 @@ const mealItemSchema = z.object({
   vitamin_d_g: z.number().nonnegative().optional().describe('Vitamin D in grams'),
 });
 
-export function registerMealTools(server: McpServer, db: DbClient, userId: string): void {
-  server.tool(
-    'log_meal',
+export function registerMealTools(
+  server: McpServer,
+  db: DbClient,
+  userId: string,
+  canWrite = true,
+): void {
+  if (canWrite) {
+    server.tool(
+      'log_meal',
     'Record a meal with individual dishes/foods, weights, calories, macros, and optional micronutrients.',
     {
       eaten_at: z.string().optional().describe('ISO 8601 timestamp (defaults to now)'),
@@ -97,6 +103,7 @@ export function registerMealTools(server: McpServer, db: DbClient, userId: strin
       }
     },
   );
+  }
 
   server.tool(
     'get_meals',

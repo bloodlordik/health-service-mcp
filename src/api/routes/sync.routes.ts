@@ -1,5 +1,5 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
-import { authMiddleware, getAuthUserId } from '../../auth/middleware.js';
+import { authMiddleware, getAuthUserId, requireRestMethodScope } from '../../auth/middleware.js';
 import { BadRequestError } from '../../core/errors.js';
 import type { AppBindings } from '../../core/types.js';
 import {
@@ -16,7 +16,7 @@ import {
 
 export function createSyncRoutes(): OpenAPIHono<AppBindings> {
   const app = new OpenAPIHono<AppBindings>();
-  app.use('*', authMiddleware);
+  app.use('*', authMiddleware, requireRestMethodScope);
 
   const batchRoute = createRoute({
     method: 'post',

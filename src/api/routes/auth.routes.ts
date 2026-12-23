@@ -1,8 +1,14 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
-import { authMiddleware, getAuthUserId } from '../../auth/middleware.js';
+import {
+  authMiddleware,
+  getAuthUserId,
+  requireJwtSession,
+} from '../../auth/middleware.js';
 import type { AppBindings } from '../../core/types.js';
 import {
   createApiToken,
+  deleteApiToken,
+  getApiTokenById,
   getUserProfile,
   listApiTokens,
   loginUser,
@@ -10,8 +16,14 @@ import {
   refreshSession,
   registerUser,
   revokeApiToken,
+  rotateApiToken,
+  updateApiToken,
 } from '../../services/auth.service.js';
-import { AuthScopeSchema, ErrorResponseSchema } from '../schemas.js';
+import {
+  AuthScopeSchema,
+  ErrorResponseSchema,
+  IsoTimestampSchema,
+} from '../schemas.js';
 
 const UserSchema = z.object({
   id: z.string(),
@@ -30,14 +42,20 @@ const TokenPairResponseSchema = z.object({
   expires_in: z.number().int(),
 });
 
+const ApiTokenStatusSchema = z.enum(['active', 'revoked', 'expired']);
+const ApiTokenFilterStatusSchema = z.enum(['all', 'active', 'revoked', 'expired']);
+
 const ApiTokenInfoSchema = z.object({
   id: z.string(),
   name: z.string(),
+  token_prefix: z.string().nullable(),
   scopes: z.array(AuthScopeSchema),
+  status: ApiTokenStatusSchema,
   last_used_at: z.string().nullable(),
   expires_at: z.string().nullable(),
   revoked_at: z.string().nullable(),
   created_at: z.string(),
+  updated_at: z.string().nullable(),
 });
 
 export function createAuthRoutes(): OpenAPIHono<AppBindings> {
@@ -160,8 +178,9 @@ export function createAuthRoutes(): OpenAPIHono<AppBindings> {
   // Protected session routes
   app.use('/me', authMiddleware);
   app.use('/logout', authMiddleware);
-  app.use('/tokens', authMiddleware);
-  app.use('/tokens/*', authMiddleware);
+  // Token management requires a real user login session (JWT), never an API token
+  app.use('/tokens', authMiddleware, requireJwtSession);
+  app.use('/tokens/*', authMiddleware, requireJwtSession);
 
   const meRoute = createRoute({
     method: 'get',
@@ -230,16 +249,17 @@ export function createAuthRoutes(): OpenAPIHono<AppBindings> {
     method: 'post',
     path: '/tokens',
     tags: ['Auth'],
-    summary: 'Create a long-lived personal API token (hh_live_...)',
+    summary: 'Create a long-lived personal API/MCP token (hh_live_...)',
     security: [{ BearerAuth: [] }],
     request: {
       body: {
         content: {
           'application/json': {
             schema: z.object({
-              name: z.string().min(1).max(120),
-              scopes: z.array(AuthScopeSchema).optional(),
-              expires_in_days: z.number().int().positive().max(3650).optional(),
+              name: z.string().trim().min(1).max(120),
+              scopes: z.array(AuthScopeSchema).min(1).optional(),
+              expires_in_days: z.number().int().positive().max(3650).nullable().optional(),
+              expires_at: IsoTimestampSchema.nullable().optional(),
             }),
           },
         },
@@ -257,6 +277,18 @@ export function createAuthRoutes(): OpenAPIHono<AppBindings> {
           },
         },
       },
+      400: {
+        description: 'Invalid token parameters',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
+      401: {
+        description: 'Unauthorized',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
+      403: {
+        description: 'JWT session required (API tokens cannot manage tokens)',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
     },
   });
 
@@ -271,8 +303,13 @@ export function createAuthRoutes(): OpenAPIHono<AppBindings> {
     method: 'get',
     path: '/tokens',
     tags: ['Auth'],
-    summary: 'List personal API tokens',
+    summary: 'List personal API/MCP tokens with optional status filter',
     security: [{ BearerAuth: [] }],
+    request: {
+      query: z.object({
+        status: ApiTokenFilterStatusSchema.optional(),
+      }),
+    },
     responses: {
       200: {
         description: 'List of API tokens',
@@ -280,20 +317,112 @@ export function createAuthRoutes(): OpenAPIHono<AppBindings> {
           'application/json': { schema: z.object({ tokens: z.array(ApiTokenInfoSchema) }) },
         },
       },
+      401: {
+        description: 'Unauthorized',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
+      403: {
+        description: 'JWT session required',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
     },
   });
 
   app.openapi(listTokensRoute, async (c) => {
     const userId = getAuthUserId(c);
-    const tokens = await listApiTokens(c.get('db'), userId);
+    const { status } = c.req.valid('query');
+    const tokens = await listApiTokens(c.get('db'), userId, { status });
     return c.json({ tokens }, 200);
   });
 
-  const revokeTokenRoute = createRoute({
-    method: 'delete',
+  const getTokenRoute = createRoute({
+    method: 'get',
     path: '/tokens/{id}',
     tags: ['Auth'],
-    summary: 'Revoke a personal API token',
+    summary: 'Get metadata for a single personal API/MCP token',
+    security: [{ BearerAuth: [] }],
+    request: {
+      params: z.object({ id: z.string() }),
+    },
+    responses: {
+      200: {
+        description: 'Token metadata',
+        content: {
+          'application/json': {
+            schema: z.object({ token_info: ApiTokenInfoSchema }),
+          },
+        },
+      },
+      404: {
+        description: 'Token not found',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
+    },
+  });
+
+  app.openapi(getTokenRoute, async (c) => {
+    const userId = getAuthUserId(c);
+    const { id } = c.req.valid('param');
+    const tokenInfo = await getApiTokenById(c.get('db'), userId, id);
+    return c.json({ token_info: tokenInfo }, 200);
+  });
+
+  const updateTokenRoute = createRoute({
+    method: 'patch',
+    path: '/tokens/{id}',
+    tags: ['Auth'],
+    summary: 'Update token name and/or scopes',
+    security: [{ BearerAuth: [] }],
+    request: {
+      params: z.object({ id: z.string() }),
+      body: {
+        content: {
+          'application/json': {
+            schema: z.object({
+              name: z.string().trim().min(1).max(120).optional(),
+              scopes: z.array(AuthScopeSchema).min(1).optional(),
+            }),
+          },
+        },
+      },
+    },
+    responses: {
+      200: {
+        description: 'Token updated',
+        content: {
+          'application/json': {
+            schema: z.object({ token_info: ApiTokenInfoSchema }),
+          },
+        },
+      },
+      400: {
+        description: 'Invalid update payload',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
+      404: {
+        description: 'Token not found',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
+      409: {
+        description: 'Cannot update a revoked token',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
+    },
+  });
+
+  app.openapi(updateTokenRoute, async (c) => {
+    const userId = getAuthUserId(c);
+    const { id } = c.req.valid('param');
+    const body = c.req.valid('json');
+    const tokenInfo = await updateApiToken(c.get('db'), userId, id, body);
+    return c.json({ token_info: tokenInfo }, 200);
+  });
+
+  const revokeTokenRoute = createRoute({
+    method: 'post',
+    path: '/tokens/{id}/revoke',
+    tags: ['Auth'],
+    summary: 'Revoke a personal API/MCP token (soft revoke, keeps record in history)',
     security: [{ BearerAuth: [] }],
     request: {
       params: z.object({ id: z.string() }),
@@ -303,7 +432,12 @@ export function createAuthRoutes(): OpenAPIHono<AppBindings> {
         description: 'Token revoked',
         content: {
           'application/json': {
-            schema: z.object({ id: z.string(), revoked_at: z.string() }),
+            schema: z.object({
+              id: z.string(),
+              revoked_at: z.string(),
+              status: z.literal('revoked'),
+              token_info: ApiTokenInfoSchema,
+            }),
           },
         },
       },
@@ -318,6 +452,116 @@ export function createAuthRoutes(): OpenAPIHono<AppBindings> {
     const userId = getAuthUserId(c);
     const { id } = c.req.valid('param');
     const result = await revokeApiToken(c.get('db'), userId, id);
+    return c.json(result, 200);
+  });
+
+  const rotateTokenRoute = createRoute({
+    method: 'post',
+    path: '/tokens/{id}/rotate',
+    tags: ['Auth'],
+    summary: 'Rotate a token: issue a replacement token and revoke the old one',
+    security: [{ BearerAuth: [] }],
+    request: {
+      params: z.object({ id: z.string() }),
+      body: {
+        content: {
+          'application/json': {
+            schema: z.object({
+              expires_in_days: z.number().int().positive().max(3650).nullable().optional(),
+              expires_at: IsoTimestampSchema.nullable().optional(),
+            }),
+          },
+        },
+        required: false,
+      },
+    },
+    responses: {
+      201: {
+        description: 'Token rotated (new raw token is returned only once)',
+        content: {
+          'application/json': {
+            schema: z.object({
+              token: z.string(),
+              token_info: ApiTokenInfoSchema,
+              revoked_token_id: z.string(),
+            }),
+          },
+        },
+      },
+      400: {
+        description: 'Invalid expiry options',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
+      404: {
+        description: 'Token not found',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
+      409: {
+        description: 'Cannot rotate a revoked token',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
+    },
+  });
+
+  app.openapi(rotateTokenRoute, async (c) => {
+    const userId = getAuthUserId(c);
+    const { id } = c.req.valid('param');
+    let body: { expires_in_days?: number | null; expires_at?: string | null } | undefined;
+    const rawText = await c.req.text();
+    if (rawText.trim().length > 0) {
+      const parsed = z
+        .object({
+          expires_in_days: z.number().int().positive().max(3650).nullable().optional(),
+          expires_at: IsoTimestampSchema.nullable().optional(),
+        })
+        .safeParse(JSON.parse(rawText));
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: 'Request validation failed',
+              details: parsed.error.issues,
+            },
+          },
+          400,
+        );
+      }
+      body = parsed.data;
+    }
+    const result = await rotateApiToken(c.get('db'), userId, id, body);
+    return c.json(result, 201);
+  });
+
+  const deleteTokenRoute = createRoute({
+    method: 'delete',
+    path: '/tokens/{id}',
+    tags: ['Auth'],
+    summary: 'Permanently delete a personal API/MCP token',
+    security: [{ BearerAuth: [] }],
+    request: {
+      params: z.object({ id: z.string() }),
+    },
+    responses: {
+      200: {
+        description: 'Token permanently deleted',
+        content: {
+          'application/json': {
+            schema: z.object({ id: z.string(), deleted: z.literal(true) }),
+          },
+        },
+      },
+      404: {
+        description: 'Token not found',
+        content: { 'application/json': { schema: ErrorResponseSchema } },
+      },
+    },
+  });
+
+  app.openapi(deleteTokenRoute, async (c) => {
+    const userId = getAuthUserId(c);
+    const { id } = c.req.valid('param');
+    const result = await deleteApiToken(c.get('db'), userId, id);
     return c.json(result, 200);
   });
 

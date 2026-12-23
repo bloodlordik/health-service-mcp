@@ -1,5 +1,5 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
-import { authMiddleware, getAuthUserId } from '../../auth/middleware.js';
+import { authMiddleware, getAuthUserId, requireRestMethodScope } from '../../auth/middleware.js';
 import type { AppBindings } from '../../core/types.js';
 import {
   listDailyActivity,
@@ -19,7 +19,7 @@ import {
 
 export function createActivityRoutes(): OpenAPIHono<AppBindings> {
   const app = new OpenAPIHono<AppBindings>();
-  app.use('*', authMiddleware);
+  app.use('*', authMiddleware, requireRestMethodScope);
 
   const upsertDailyRoute = createRoute({
     method: 'post',

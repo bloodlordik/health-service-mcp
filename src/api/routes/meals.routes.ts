@@ -1,5 +1,5 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
-import { authMiddleware, getAuthUserId } from '../../auth/middleware.js';
+import { authMiddleware, getAuthUserId, requireRestMethodScope } from '../../auth/middleware.js';
 import type { AppBindings } from '../../core/types.js';
 import {
   createMeal,
@@ -19,7 +19,7 @@ import {
 
 export function createMealsRoutes(): OpenAPIHono<AppBindings> {
   const app = new OpenAPIHono<AppBindings>();
-  app.use('*', authMiddleware);
+  app.use('*', authMiddleware, requireRestMethodScope);
 
   const createMealRoute = createRoute({
     method: 'post',

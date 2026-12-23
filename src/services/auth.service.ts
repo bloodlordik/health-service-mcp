@@ -13,6 +13,7 @@ import {
 } from '../auth/jwt.js';
 import type { AppConfig } from '../core/config.js';
 import {
+  BadRequestError,
   ConflictError,
   ForbiddenError,
   NotFoundError,
@@ -40,14 +41,87 @@ export interface AuthTokenPairResponse {
   expires_in: number;
 }
 
+export type ApiTokenStatus = 'active' | 'revoked' | 'expired';
+export type ApiTokenFilterStatus = ApiTokenStatus | 'all';
+
 export interface PublicApiToken {
   id: string;
   name: string;
+  token_prefix: string | null;
   scopes: AuthScope[];
+  status: ApiTokenStatus;
   last_used_at: string | null;
   expires_at: string | null;
   revoked_at: string | null;
   created_at: string;
+  updated_at: string | null;
+}
+
+const TOKEN_PREFIX_LENGTH = 16;
+
+function computeTokenStatus(
+  row: Pick<typeof apiTokens.$inferSelect, 'revokedAt' | 'expiresAt'>,
+  nowMs = Date.now(),
+): ApiTokenStatus {
+  if (row.revokedAt) return 'revoked';
+  if (row.expiresAt && new Date(row.expiresAt).getTime() <= nowMs) return 'expired';
+  return 'active';
+}
+
+function toPublicApiToken(
+  row: typeof apiTokens.$inferSelect,
+  nowMs = Date.now(),
+): PublicApiToken {
+  return {
+    id: row.id,
+    name: row.name,
+    token_prefix: row.tokenPrefix ?? null,
+    scopes: parseScopesList(row.scopes),
+    status: computeTokenStatus(row, nowMs),
+    last_used_at: row.lastUsedAt,
+    expires_at: row.expiresAt,
+    revoked_at: row.revokedAt,
+    created_at: row.createdAt,
+    updated_at: row.updatedAt ?? null,
+  };
+}
+
+function normalizeTokenScopes(scopes?: AuthScope[]): AuthScope[] {
+  if (scopes === undefined) {
+    return ['read', 'write', 'mcp'];
+  }
+  const unique = new Set<AuthScope>();
+  for (const s of scopes) {
+    if (s === 'read' || s === 'write' || s === 'mcp') {
+      unique.add(s);
+    }
+  }
+  if (unique.size === 0) {
+    throw new BadRequestError('At least one scope is required');
+  }
+  return Array.from(unique);
+}
+
+function resolveTokenExpiry(input: {
+  expires_in_days?: number | null;
+  expires_at?: string | null;
+}): string | null {
+  const hasDays = input.expires_in_days !== undefined && input.expires_in_days !== null;
+  const hasDate = input.expires_at !== undefined && input.expires_at !== null;
+  if (hasDays && hasDate) {
+    throw new BadRequestError('Specify either expires_in_days or expires_at, not both');
+  }
+  if (hasDate) {
+    const ts = Date.parse(input.expires_at as string);
+    if (Number.isNaN(ts) || ts <= Date.now()) {
+      throw new BadRequestError('expires_at must be a valid future ISO 8601 timestamp');
+    }
+    return new Date(ts).toISOString();
+  }
+  if (hasDays) {
+    return new Date(Date.now() + (input.expires_in_days as number) * 86_400_000).toISOString();
+  }
+  return null;
 }
 
 function toPublicUser(row: typeof users.$inferSelect): PublicUser {
@@ -313,41 +387,49 @@ export async function createApiToken(
   input: {
     name: string;
     scopes?: AuthScope[];
-    expires_in_days?: number;
+    expires_in_days?: number | null;
+    expires_at?: string | null;
   },
 ): Promise<{ token: string; token_info: PublicApiToken }> {
-  const scopes: AuthScope[] =
-    input.scopes && input.scopes.length > 0 ? input.scopes : ['read', 'write', 'mcp'];
+  const trimmedName = input.name.trim();
+  if (!trimmedName) {
+    throw new BadRequestError('Token name cannot be empty');
+  }
+  const scopes = normalizeTokenScopes(input.scopes);
+  const expiresAt = resolveTokenExpiry(input);
   const rawToken = generateOpaqueToken(API_TOKEN_PREFIX);
+  const tokenPrefix = rawToken.slice(0, TOKEN_PREFIX_LENGTH);
   const tokenHash = await sha256Hex(rawToken);
   const now = nowUtcIso();
   const id = crypto.randomUUID();
-  const expiresAt = input.expires_in_days
-    ? new Date(Date.now() + input.expires_in_days * 86_400_000).toISOString()
-    : null;
 
   await db.insert(apiTokens).values({
     id,
     userId,
-    name: input.name.trim(),
+    name: trimmedName,
+    tokenPrefix,
     tokenHash,
     scopes: JSON.stringify(scopes),
     lastUsedAt: null,
     expiresAt,
     revokedAt: null,
     createdAt: now,
+    updatedAt: now,
   });
 
   return {
     token: rawToken,
     token_info: {
       id,
-      name: input.name.trim(),
+      name: trimmedName,
+      token_prefix: tokenPrefix,
       scopes,
+      status: 'active',
       last_used_at: null,
       expires_at: expiresAt,
       revoked_at: null,
       created_at: now,
+      updated_at: now,
     },
   };
 }
@@ -355,6 +437,7 @@ export async function createApiToken(
 export async function listApiTokens(
   db: DbClient,
   userId: string,
+  options?: { status?: ApiTokenFilterStatus },
 ): Promise<PublicApiToken[]> {
   const rows = await db
     .select()
@@ -362,22 +445,91 @@ export async function listApiTokens(
     .where(eq(apiTokens.userId, userId))
     .orderBy(desc(apiTokens.createdAt));
 
-  return rows.map((row) => ({
-    id: row.id,
-    name: row.name,
-    scopes: parseScopesList(row.scopes),
-    last_used_at: row.lastUsedAt,
-    expires_at: row.expiresAt,
-    revoked_at: row.revokedAt,
-    created_at: row.createdAt,
-  }));
+  const nowMs = Date.now();
+  const mapped = rows.map((row) => toPublicApiToken(row, nowMs));
+  const statusFilter = options?.status;
+  if (statusFilter && statusFilter !== 'all') {
+    return mapped.filter((t) => t.status === statusFilter);
+  }
+  return mapped;
+}
+
+export async function getApiTokenById(
+  db: DbClient,
+  userId: string,
+  tokenId: string,
+): Promise<PublicApiToken> {
+  const [existing] = await db
+    .select()
+    .from(apiTokens)
+    .where(and(eq(apiTokens.id, tokenId), eq(apiTokens.userId, userId)))
+    .limit(1);
+  if (!existing) {
+    throw new NotFoundError('API token not found');
+  }
+  return toPublicApiToken(existing);
+}
+
+export async function updateApiToken(
+  db: DbClient,
+  userId: string,
+  tokenId: string,
+  input: {
+    name?: string;
+    scopes?: AuthScope[];
+  },
+): Promise<PublicApiToken> {
+  if (input.name === undefined && input.scopes === undefined) {
+    throw new BadRequestError('Provide at least one field to update (name or scopes)');
+  }
+
+  const [existing] = await db
+    .select()
+    .from(apiTokens)
+    .where(and(eq(apiTokens.id, tokenId), eq(apiTokens.userId, userId)))
+    .limit(1);
+  if (!existing) {
+    throw new NotFoundError('API token not found');
+  }
+  if (existing.revokedAt) {
+    throw new ConflictError('Cannot update a revoked API token');
+  }
+
+  const nextName = input.name !== undefined ? input.name.trim() : existing.name;
+  if (!nextName) {
+    throw new BadRequestError('Token name cannot be empty');
+  }
+  const nextScopes =
+    input.scopes !== undefined ? normalizeTokenScopes(input.scopes) : parseScopesList(existing.scopes);
+  const now = nowUtcIso();
+
+  await db
+    .update(apiTokens)
+    .set({
+      name: nextName,
+      scopes: JSON.stringify(nextScopes),
+      updatedAt: now,
+    })
+    .where(and(eq(apiTokens.id, tokenId), eq(apiTokens.userId, userId)));
+
+  return toPublicApiToken({
+    ...existing,
+    name: nextName,
+    scopes: JSON.stringify(nextScopes),
+    updatedAt: now,
+  });
 }
 
 export async function revokeApiToken(
   db: DbClient,
   userId: string,
   tokenId: string,
-): Promise<{ id: string; revoked_at: string }> {
+): Promise<{
+  id: string;
+  revoked_at: string;
+  status: 'revoked';
+  token_info: PublicApiToken;
+}> {
   const [existing] = await db
     .select()
     .from(apiTokens)
@@ -387,11 +539,120 @@ export async function revokeApiToken(
     throw new NotFoundError('API token not found');
   }
   const revokedAt = existing.revokedAt ?? nowUtcIso();
+  const updatedAt = existing.revokedAt ? (existing.updatedAt ?? existing.revokedAt) : revokedAt;
   if (!existing.revokedAt) {
     await db
       .update(apiTokens)
-      .set({ revokedAt })
+      .set({ revokedAt, updatedAt })
       .where(and(eq(apiTokens.id, tokenId), eq(apiTokens.userId, userId)));
   }
-  return { id: tokenId, revoked_at: revokedAt };
+  return {
+    id: tokenId,
+    revoked_at: revokedAt,
+    status: 'revoked',
+    token_info: toPublicApiToken({
+      ...existing,
+      revokedAt,
+      updatedAt,
+    }),
+  };
+}
+
+export async function rotateApiToken(
+  db: DbClient,
+  userId: string,
+  tokenId: string,
+  input?: {
+    expires_in_days?: number | null;
+    expires_at?: string | null;
+  },
+): Promise<{
+  token: string;
+  token_info: PublicApiToken;
+  revoked_token_id: string;
+}> {
+  const [existing] = await db
+    .select()
+    .from(apiTokens)
+    .where(and(eq(apiTokens.id, tokenId), eq(apiTokens.userId, userId)))
+    .limit(1);
+  if (!existing) {
+    throw new NotFoundError('API token not found');
+  }
+  if (existing.revokedAt) {
+    throw new ConflictError('Cannot rotate a revoked API token');
+  }
+
+  let nextExpiresAt: string | null = null;
+  if (input && (input.expires_in_days !== undefined || input.expires_at !== undefined)) {
+    nextExpiresAt = resolveTokenExpiry(input);
+  } else if (existing.expiresAt) {
+    const ttlMs = new Date(existing.expiresAt).getTime() - new Date(existing.createdAt).getTime();
+    nextExpiresAt = ttlMs > 0 ? new Date(Date.now() + ttlMs).toISOString() : null;
+  }
+
+  const scopes = parseScopesList(existing.scopes);
+  const rawToken = generateOpaqueToken(API_TOKEN_PREFIX);
+  const tokenPrefix = rawToken.slice(0, TOKEN_PREFIX_LENGTH);
+  const tokenHash = await sha256Hex(rawToken);
+  const now = nowUtcIso();
+  const newId = crypto.randomUUID();
+
+  // D1-safe sequential operations: insert new token first, then revoke the old one
+  await db.insert(apiTokens).values({
+    id: newId,
+    userId,
+    name: existing.name,
+    tokenPrefix,
+    tokenHash,
+    scopes: JSON.stringify(scopes),
+    lastUsedAt: null,
+    expiresAt: nextExpiresAt,
+    revokedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  await db
+    .update(apiTokens)
+    .set({ revokedAt: now, updatedAt: now })
+    .where(and(eq(apiTokens.id, tokenId), eq(apiTokens.userId, userId)));
+
+  return {
+    token: rawToken,
+    token_info: {
+      id: newId,
+      name: existing.name,
+      token_prefix: tokenPrefix,
+      scopes,
+      status: 'active',
+      last_used_at: null,
+      expires_at: nextExpiresAt,
+      revoked_at: null,
+      created_at: now,
+      updated_at: now,
+    },
+    revoked_token_id: tokenId,
+  };
+}
+
+export async function deleteApiToken(
+  db: DbClient,
+  userId: string,
+  tokenId: string,
+): Promise<{ id: string; deleted: true }> {
+  const [existing] = await db
+    .select({ id: apiTokens.id })
+    .from(apiTokens)
+    .where(and(eq(apiTokens.id, tokenId), eq(apiTokens.userId, userId)))
+    .limit(1);
+  if (!existing) {
+    throw new NotFoundError('API token not found');
+  }
+
+  await db
+    .delete(apiTokens)
+    .where(and(eq(apiTokens.id, tokenId), eq(apiTokens.userId, userId)));
+
+  return { id: tokenId, deleted: true };
 }

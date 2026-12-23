@@ -7,6 +7,7 @@ import { createHealthMcpServer } from './server.js';
 export async function mcpHandler(c: Context<AppBindings>): Promise<Response> {
   const userId = getAuthUserId(c);
   const db = c.get('db');
+  const scopes = c.get('scopes') ?? [];
 
   // Stateless Streamable HTTP transport works identically in Cloudflare Workers isolates and Node.js
   const transport = new WebStandardStreamableHTTPServerTransport({
@@ -14,7 +15,7 @@ export async function mcpHandler(c: Context<AppBindings>): Promise<Response> {
     enableJsonResponse: true,
   });
 
-  const server = createHealthMcpServer(db, userId);
+  const server = createHealthMcpServer(db, userId, scopes);
   await server.connect(transport);
 
   try {

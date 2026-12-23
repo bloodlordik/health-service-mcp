@@ -12,6 +12,7 @@ export function registerLabTools(
   server: McpServer,
   db: DbClient,
   userId: string,
+  canWrite = true,
 ): void {
   server.tool(
     'get_lab_catalog',
@@ -38,8 +39,9 @@ export function registerLabTools(
     },
   );
 
-  server.tool(
-    'log_lab_results',
+  if (canWrite) {
+    server.tool(
+      'log_lab_results',
     'Record one or more laboratory test results. Prefer passing biomarker_id from get_lab_catalog when the test already exists (passing the lab label in name will automatically add it as an alias).',
     {
       records: z
@@ -116,4 +118,5 @@ export function registerLabTools(
       }
     },
   );
+  }
 }

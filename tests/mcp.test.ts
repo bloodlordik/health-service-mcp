@@ -347,4 +347,90 @@ describe('Embedded MCP Server', () => {
       ctx.close();
     }
   });
+
+  it('enforces mcp and write scopes on /mcp endpoint and mutating tools', async () => {
+    const ctx = await createTestApp();
+    try {
+      const user = await registerTestUser(ctx.app, 'mcp-scopes@example.com', 'Password123!');
+      const makeToken = async (name: string, scopes: string[]) => {
+        const res = await ctx.app.request('/api/v1/auth/tokens', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${user.access_token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ name, scopes }),
+        });
+        expect(res.status).toBe(201);
+        return (await res.json<{ token: string }>()).token;
+      };
+
+      const noMcpToken = await makeToken('NoMcp', ['read', 'write']);
+      const mcpReadToken = await makeToken('McpRead', ['mcp']);
+      const mcpWriteToken = await makeToken('McpWrite', ['mcp', 'write']);
+
+      // Token without mcp scope -> 403
+      const deniedRes = await rpc(ctx.app, noMcpToken, 'tools/list');
+      expect(deniedRes.status).toBe(403);
+
+      // Token with ['mcp'] only -> only 6 read-only tools exposed
+      const readListRes = await rpc(ctx.app, mcpReadToken, 'tools/list');
+      expect(readListRes.status).toBe(200);
+      const readListJson = await readListRes.json<{ result: { tools: Array<{ name: string }> } }>();
+      expect(readListJson.result.tools.map((t) => t.name).sort()).toEqual([
+        'get_health_period',
+        'get_health_summary',
+        'get_lab_analytics',
+        'get_lab_catalog',
+        'get_meals',
+        'get_nutrition_analytics',
+      ]);
+
+      // Read tool and resource succeed
+      expect(
+        (
+          await rpc(ctx.app, mcpReadToken, 'tools/call', {
+            name: 'get_health_summary',
+            arguments: { days: 7 },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (await rpc(ctx.app, mcpReadToken, 'resources/read', { uri: 'health://profile' })).status,
+      ).toBe(200);
+
+      // Calling mutating tool with read-only mcp token returns JSON-RPC error / isError
+      const blockedWriteRes = await rpc(ctx.app, mcpReadToken, 'tools/call', {
+        name: 'log_meal',
+        arguments: {
+          meal_type: 'snack',
+          items: [{ name: 'Apple', weight_g: 150, calories_kcal: 78, protein_g: 0, fat_g: 0, carbs_g: 21 }],
+        },
+      });
+      const blockedWriteJson = await blockedWriteRes.json<{
+        error?: unknown;
+        result?: { isError?: boolean };
+      }>();
+      expect(Boolean(blockedWriteJson.error || blockedWriteJson.result?.isError)).toBe(true);
+
+      // Token with ['mcp', 'write'] -> all 15 tools exposed and log_meal succeeds
+      const writeListRes = await rpc(ctx.app, mcpWriteToken, 'tools/list');
+      expect(writeListRes.status).toBe(200);
+      const writeListJson = await writeListRes.json<{ result: { tools: Array<{ name: string }> } }>();
+      expect(writeListJson.result.tools).toHaveLength(15);
+
+      const okWriteRes = await rpc(ctx.app, mcpWriteToken, 'tools/call', {
+        name: 'log_meal',
+        arguments: {
+          meal_type: 'snack',
+          items: [{ name: 'Banana', weight_g: 120, calories_kcal: 105, protein_g: 1.3, fat_g: 0.4, carbs_g: 27 }],
+        },
+      });
+      expect(okWriteRes.status).toBe(200);
+      const okWriteJson = await okWriteRes.json<{ result?: { isError?: boolean; content?: Array<{ text: string }> } }>();
+      expect(okWriteJson.result?.isError).not.toBe(true);
+    } finally {
+      ctx.close();
+    }
+  });
 });

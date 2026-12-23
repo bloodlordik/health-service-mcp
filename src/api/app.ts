@@ -1,6 +1,7 @@
 import { OpenAPIHono } from '@hono/zod-openapi';
 import { apiReference } from '@scalar/hono-api-reference';
 import { cors } from 'hono/cors';
+import { HTTPException } from 'hono/http-exception';
 import { authMiddleware, requireScope } from '../auth/middleware.js';
 import { AppError } from '../core/errors.js';
 import type { AppBindings } from '../core/types.js';
@@ -15,6 +16,7 @@ import { createLabsRoutes } from './routes/labs.routes.js';
 import { createMealsRoutes } from './routes/meals.routes.js';
 import { createSleepRoutes } from './routes/sleep.routes.js';
 import { createSyncRoutes } from './routes/sync.routes.js';
+import { renderTokensUiHtml } from './ui/tokens-page.js';
 
 export function createApp(): OpenAPIHono<AppBindings> {
   const app = new OpenAPIHono<AppBindings>({
@@ -61,6 +63,18 @@ export function createApp(): OpenAPIHono<AppBindings> {
       );
     }
 
+    if (err instanceof HTTPException) {
+      return c.json(
+        {
+          error: {
+            code: err.status === 415 ? 'UNSUPPORTED_MEDIA_TYPE' : `HTTP_${err.status}`,
+            message: err.message || 'HTTP error',
+          },
+        },
+        err.status as 400 | 401 | 403 | 404 | 409 | 415 | 422 | 500,
+      );
+    }
+
     console.error('Unhandled error:', err);
     return c.json(
       {
@@ -70,6 +84,26 @@ export function createApp(): OpenAPIHono<AppBindings> {
         },
       },
       500,
+    );
+  });
+
+  // Embedded Web UI for token management (API & MCP keys)
+  app.get('/', (c) => {
+    const cfg = c.get('config');
+    return c.html(
+      renderTokensUiHtml({
+        allowRegistration: cfg.allowRegistration,
+        inviteRequired: Boolean(cfg.inviteCode),
+      }),
+    );
+  });
+  app.get('/tokens', (c) => {
+    const cfg = c.get('config');
+    return c.html(
+      renderTokensUiHtml({
+        allowRegistration: cfg.allowRegistration,
+        inviteRequired: Boolean(cfg.inviteCode),
+      }),
     );
   });
 

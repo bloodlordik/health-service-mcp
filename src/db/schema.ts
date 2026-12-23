@@ -46,12 +46,14 @@ export const apiTokens = sqliteTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
+    tokenPrefix: text('token_prefix'),
     tokenHash: text('token_hash').notNull().unique(),
     scopes: text('scopes').notNull(),
     lastUsedAt: text('last_used_at'),
     expiresAt: text('expires_at'),
     revokedAt: text('revoked_at'),
     createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at'),
   },
   (table) => [index('idx_api_tokens_user_id').on(table.userId)],
 );
