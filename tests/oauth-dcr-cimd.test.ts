@@ -368,6 +368,9 @@ describe('OAuth 2.1 DCR, CIMD, RFC 8707 & Structured Logging', () => {
       const cimdRedirect = 'https://client.example.com/oauth/callback';
       const badSecretUrl = 'https://bad-secret.example.com/client.json';
       const mismatchIdUrl = 'https://mismatch.example.com/client.json';
+      const redirectCimdUrl = 'https://redirect.example.com/client.json';
+      const claudeCimdUrl = 'https://claude.ai/oauth/mcp-oauth-client-metadata';
+      const claudeRedirect = 'https://claude.ai/api/mcp/auth_callback';
 
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -387,6 +390,36 @@ describe('OAuth 2.1 DCR, CIMD, RFC 8707 & Structured Logging', () => {
               },
             },
           );
+        }
+        if (url === claudeCimdUrl) {
+          return new Response(
+            JSON.stringify({
+              client_id: claudeCimdUrl,
+              client_name: 'Claude',
+              client_uri: 'https://claude.ai',
+              redirect_uris: [claudeRedirect],
+              grant_types: [
+                'authorization_code',
+                'refresh_token',
+                'urn:ietf:params:oauth:grant-type:jwt-bearer',
+              ],
+              response_types: ['code'],
+              token_endpoint_auth_method: 'none',
+            }),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                'Cache-Control': 'public, max-age=300',
+              },
+            },
+          );
+        }
+        if (url === redirectCimdUrl) {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: 'https://127.0.0.1/secret' },
+          });
         }
         if (url === badSecretUrl) {
           return new Response(
@@ -462,6 +495,45 @@ describe('OAuth 2.1 DCR, CIMD, RFC 8707 & Structured Logging', () => {
         }).toString()}`,
       );
       expect(mismatchRes.status).toBe(400);
+
+      // Reject 302 redirect from CIMD URL (manual redirect handling for Workers compatibility)
+      const redirectRes = await ctx.app.request(
+        `/oauth/authorize?${new URLSearchParams({
+          response_type: 'code',
+          client_id: redirectCimdUrl,
+          redirect_uri: 'https://redirect.example.com/cb',
+          code_challenge: codeChallenge,
+          code_challenge_method: 'S256',
+        }).toString()}`,
+      );
+      expect(redirectRes.status).toBe(400);
+      expect(await redirectRes.json()).toMatchObject({
+        error: 'invalid_client',
+        error_description: 'CIMD metadata URL must not redirect (HTTP 302)',
+      });
+      expect(fetchSpy).toHaveBeenCalledWith(
+        redirectCimdUrl,
+        expect.objectContaining({ redirect: 'manual' }),
+      );
+
+      // Accept Claude-shaped CIMD metadata (Cache-Control: public, max-age=300, extra grant_types)
+      const claudeAuthRes = await ctx.app.request(
+        `/oauth/authorize?${new URLSearchParams({
+          response_type: 'code',
+          client_id: claudeCimdUrl,
+          redirect_uri: claudeRedirect,
+          code_challenge: codeChallenge,
+          code_challenge_method: 'S256',
+          scope: 'mcp',
+          resource: RESOURCE_URL,
+        }).toString()}`,
+      );
+      expect(claudeAuthRes.status).toBe(200);
+      expect(await claudeAuthRes.text()).toContain('Claude');
+      expect(fetchSpy).toHaveBeenCalledWith(
+        claudeCimdUrl,
+        expect.objectContaining({ redirect: 'manual' }),
+      );
 
       // Valid CIMD GET /oauth/authorize fetches metadata & displays client_name + origin
       const authGetRes = await ctx.app.request(

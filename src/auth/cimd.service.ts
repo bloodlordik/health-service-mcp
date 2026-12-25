@@ -431,10 +431,18 @@ export async function resolveCimdClient(
   try {
     const res = await fetch(clientId, {
       headers: { Accept: 'application/json' },
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(CIMD_FETCH_TIMEOUT_MS),
     });
     httpStatus = res.status;
+
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      throw new OAuthError(
+        400,
+        'invalid_client',
+        `CIMD metadata URL must not redirect (HTTP ${res.status})`,
+      );
+    }
 
     if (!res.ok) {
       throw new OAuthError(
