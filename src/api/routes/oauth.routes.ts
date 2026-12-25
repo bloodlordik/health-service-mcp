@@ -345,7 +345,13 @@ export function createOAuthRoutes(): Hono<AppBindings> {
         response_types_supported: ['code'],
         grant_types_supported: ['authorization_code', 'refresh_token'],
         code_challenge_methods_supported: ['S256'],
-        token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
+        token_endpoint_auth_methods_supported: [
+          'none',
+          'client_secret_post',
+          'client_secret_basic',
+          'private_key_jwt',
+        ],
+        token_endpoint_auth_signing_alg_values_supported: ['RS256', 'ES256', 'PS256', 'EdDSA'],
         scopes_supported: ['mcp'],
       },
       200,
@@ -581,6 +587,7 @@ export function createOAuthRoutes(): Hono<AppBindings> {
     const body = await parseOAuthRequestBody(c);
     const authHeader = c.req.header('Authorization') ?? c.req.header('authorization');
     const hasBasicAuth = Boolean(authHeader && authHeader.startsWith('Basic '));
+    const hasClientAssertion = Boolean(body['client_assertion']);
     const hasCode = Boolean(body['code']);
     const hasCodeVerifier = Boolean(body['code_verifier']);
     const grantType = body['grant_type'];
@@ -591,7 +598,14 @@ export function createOAuthRoutes(): Hono<AppBindings> {
     let clientAuthMethod: string | undefined;
 
     try {
-      const authenticated = await authenticateOAuthClient(db, authHeader, body, config, logger);
+      const authenticated = await authenticateOAuthClient(
+        db,
+        authHeader,
+        body,
+        config,
+        baseUrl,
+        logger,
+      );
       clientType = authenticated.client.type;
       clientAuthMethod = authenticated.clientAuthMethod;
       const resource = validateResourceParam(rawResource, baseUrl);
@@ -609,6 +623,7 @@ export function createOAuthRoutes(): Hono<AppBindings> {
           clientType,
           clientAuthMethod,
           hasBasicAuth,
+          hasClientAssertion,
           hasCode,
           hasCodeVerifier,
           redirectUri,
@@ -631,6 +646,7 @@ export function createOAuthRoutes(): Hono<AppBindings> {
           clientType,
           clientAuthMethod,
           hasBasicAuth,
+          hasClientAssertion,
           hasCode,
           hasCodeVerifier,
           redirectUri,
@@ -654,6 +670,7 @@ export function createOAuthRoutes(): Hono<AppBindings> {
           clientType,
           clientAuthMethod,
           hasBasicAuth,
+          hasClientAssertion,
           hasCode,
           hasCodeVerifier,
           redirectUri,
@@ -675,6 +692,7 @@ export function createOAuthRoutes(): Hono<AppBindings> {
     const config = c.get('config');
     const db = c.get('db');
     const logger = c.get('logger');
+    const baseUrl = resolvePublicBaseUrl(config, c.req.url);
     c.header('Cache-Control', 'no-store');
     c.header('Pragma', 'no-cache');
 
@@ -686,7 +704,14 @@ export function createOAuthRoutes(): Hono<AppBindings> {
 
     try {
       const authHeader = c.req.header('Authorization') ?? c.req.header('authorization');
-      const authenticated = await authenticateOAuthClient(db, authHeader, body, config, logger);
+      const authenticated = await authenticateOAuthClient(
+        db,
+        authHeader,
+        body,
+        config,
+        baseUrl,
+        logger,
+      );
       clientType = authenticated.client.type;
       clientAuthMethod = authenticated.clientAuthMethod;
     } catch (err) {

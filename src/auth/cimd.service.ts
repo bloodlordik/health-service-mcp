@@ -1,4 +1,5 @@
 import { eq } from 'drizzle-orm';
+import type { JSONWebKeySet } from 'jose';
 import type { AppConfig } from '../core/config.js';
 import type { Logger } from '../core/logger.js';
 import { nowUtcIso } from '../core/time.js';
@@ -18,6 +19,10 @@ const FORBIDDEN_AUTH_METHODS = new Set([
   'client_secret_jwt',
 ]);
 
+const ALLOWED_CIMD_AUTH_METHODS = new Set(['none', 'private_key_jwt'] as const);
+
+export type CimdAuthMethod = 'none' | 'private_key_jwt';
+
 export interface CimdClientMetadata {
   clientId: string;
   clientName?: string;
@@ -25,6 +30,11 @@ export interface CimdClientMetadata {
   logoUri?: string;
   redirectUris: string[];
   scope?: string;
+  tokenEndpointAuthMethod: CimdAuthMethod;
+  tokenEndpointAuthMethodsSupported?: CimdAuthMethod[];
+  tokenEndpointAuthSigningAlg?: string;
+  jwksUri?: string;
+  jwks?: JSONWebKeySet;
 }
 
 export function isCimdClientId(clientId: string, config: AppConfig): boolean {
@@ -275,7 +285,22 @@ function optionalString(obj: Record<string, unknown>, key: string, maxLen: numbe
   return trimmed || undefined;
 }
 
-export function validateCimdDocument(doc: unknown, expectedClientId: string): CimdClientMetadata {
+function isValidJwksObject(value: unknown): value is JSONWebKeySet {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  if (!Array.isArray(obj['keys']) || obj['keys'].length === 0) {
+    return false;
+  }
+  return obj['keys'].every((k) => Boolean(k && typeof k === 'object' && !Array.isArray(k)));
+}
+
+export function validateCimdDocument(
+  doc: unknown,
+  expectedClientId: string,
+  config?: AppConfig,
+): CimdClientMetadata {
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
     throw new OAuthError(400, 'invalid_client', 'CIMD metadata document must be a JSON object');
   }
@@ -299,6 +324,7 @@ export function validateCimdDocument(doc: unknown, expectedClientId: string): Ci
     throw new OAuthError(400, 'invalid_client', 'CIMD metadata must not contain client_secret fields');
   }
 
+  let tokenEndpointAuthMethod: CimdAuthMethod = 'none';
   const authMethod = obj['token_endpoint_auth_method'];
   if (authMethod !== undefined) {
     if (typeof authMethod !== 'string') {
@@ -311,13 +337,85 @@ export function validateCimdDocument(doc: unknown, expectedClientId: string): Ci
         `CIMD token_endpoint_auth_method "${authMethod}" is not permitted`,
       );
     }
-    if (authMethod !== 'none') {
+    if (!ALLOWED_CIMD_AUTH_METHODS.has(authMethod as CimdAuthMethod)) {
       throw new OAuthError(
         400,
         'invalid_client',
         `Unsupported CIMD token_endpoint_auth_method "${authMethod}"`,
       );
     }
+    tokenEndpointAuthMethod = authMethod as CimdAuthMethod;
+  }
+
+  let tokenEndpointAuthMethodsSupported: CimdAuthMethod[] | undefined;
+  if (obj['token_endpoint_auth_methods_supported'] !== undefined) {
+    const rawMethods = obj['token_endpoint_auth_methods_supported'];
+    if (!Array.isArray(rawMethods)) {
+      throw new OAuthError(
+        400,
+        'invalid_client',
+        'CIMD token_endpoint_auth_methods_supported must be an array',
+      );
+    }
+    const filtered: CimdAuthMethod[] = [];
+    for (const m of rawMethods) {
+      if (typeof m === 'string' && ALLOWED_CIMD_AUTH_METHODS.has(m as CimdAuthMethod)) {
+        const typed = m as CimdAuthMethod;
+        if (!filtered.includes(typed)) {
+          filtered.push(typed);
+        }
+      }
+    }
+    if (filtered.length > 0) {
+      tokenEndpointAuthMethodsSupported = filtered;
+    }
+  }
+
+  const tokenEndpointAuthSigningAlg = optionalString(obj, 'token_endpoint_auth_signing_alg', 32);
+
+  let jwksUri: string | undefined;
+  if (obj['jwks_uri'] !== undefined && obj['jwks_uri'] !== null) {
+    if (typeof obj['jwks_uri'] !== 'string') {
+      throw new OAuthError(400, 'invalid_client', 'CIMD field "jwks_uri" must be a string');
+    }
+    const candidate = obj['jwks_uri'].trim();
+    if (candidate) {
+      if (config) {
+        validateCimdUrl(candidate, config);
+      } else {
+        let parsed: URL;
+        try {
+          parsed = new URL(candidate);
+        } catch {
+          throw new OAuthError(400, 'invalid_client', 'Malformed CIMD jwks_uri URL');
+        }
+        if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.hash || parsed.search) {
+          throw new OAuthError(400, 'invalid_client', 'Invalid CIMD jwks_uri URL');
+        }
+      }
+      jwksUri = candidate;
+    }
+  }
+
+  let jwks: JSONWebKeySet | undefined;
+  if (obj['jwks'] !== undefined && obj['jwks'] !== null) {
+    if (!isValidJwksObject(obj['jwks'])) {
+      throw new OAuthError(400, 'invalid_client', 'CIMD field "jwks" must be a valid JWKS object');
+    }
+    jwks = obj['jwks'];
+  }
+
+  if (
+    tokenEndpointAuthMethod === 'private_key_jwt' &&
+    !tokenEndpointAuthMethodsSupported?.includes('none') &&
+    !jwksUri &&
+    !jwks
+  ) {
+    throw new OAuthError(
+      400,
+      'invalid_client',
+      'CIMD private_key_jwt client must provide jwks_uri or jwks',
+    );
   }
 
   return {
@@ -327,6 +425,11 @@ export function validateCimdDocument(doc: unknown, expectedClientId: string): Ci
     logoUri: optionalString(obj, 'logo_uri', 500),
     redirectUris: redirectUris as string[],
     scope: optionalString(obj, 'scope', 500),
+    tokenEndpointAuthMethod,
+    ...(tokenEndpointAuthMethodsSupported ? { tokenEndpointAuthMethodsSupported } : {}),
+    ...(tokenEndpointAuthSigningAlg ? { tokenEndpointAuthSigningAlg } : {}),
+    ...(jwksUri ? { jwksUri } : {}),
+    ...(jwks ? { jwks } : {}),
   };
 }
 
@@ -416,7 +519,7 @@ export async function resolveCimdClient(
   if (cached && new Date(cached.expiresAt).getTime() > Date.now()) {
     try {
       const parsed: unknown = JSON.parse(cached.metadataJson);
-      const validated = validateCimdDocument(parsed, clientId);
+      const validated = validateCimdDocument(parsed, clientId, config);
       logger?.info('oauth.cimd.fetch', {
         client_id: clientId,
         cacheHit: true,
@@ -460,7 +563,7 @@ export async function resolveCimdClient(
       throw new OAuthError(400, 'invalid_client', 'CIMD metadata document is not valid JSON');
     }
 
-    const validated = validateCimdDocument(doc, clientId);
+    const validated = validateCimdDocument(doc, clientId, config);
     const ttlSec = parseCacheTtlSeconds(res.headers.get('cache-control'));
     const nowIso = nowUtcIso();
     const expiresAtIso = new Date(Date.now() + ttlSec * 1000).toISOString();
@@ -502,5 +605,130 @@ export async function resolveCimdClient(
       throw err;
     }
     throw new OAuthError(400, 'invalid_client', `Failed to load CIMD metadata: ${reason}`);
+  }
+}
+
+export async function fetchCimdJwks(
+  db: DbClient,
+  config: AppConfig,
+  jwksUri: string,
+  options?: { bypassCache?: boolean; logger?: Logger },
+): Promise<{ jwks: JSONWebKeySet; cacheHit: boolean }> {
+  const logger = options?.logger;
+  const cacheKey = `jwks:${jwksUri}`;
+
+  try {
+    validateCimdUrl(jwksUri, config);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'Invalid JWKS URL';
+    logger?.warn('oauth.cimd.jwks_fetch', {
+      jwks_uri: jwksUri,
+      cacheHit: false,
+      errorReason: reason,
+    });
+    throw err;
+  }
+
+  if (!options?.bypassCache) {
+    const [cached] = await db
+      .select()
+      .from(oauthCimdCache)
+      .where(eq(oauthCimdCache.clientId, cacheKey))
+      .limit(1);
+
+    if (cached && new Date(cached.expiresAt).getTime() > Date.now()) {
+      try {
+        const parsed: unknown = JSON.parse(cached.metadataJson);
+        if (isValidJwksObject(parsed)) {
+          logger?.info('oauth.cimd.jwks_fetch', {
+            jwks_uri: jwksUri,
+            cacheHit: true,
+          });
+          return { jwks: parsed, cacheHit: true };
+        }
+      } catch {
+        // Cache entry malformed; proceed to refetch
+      }
+    }
+  }
+
+  let httpStatus: number | undefined;
+  try {
+    const res = await fetch(jwksUri, {
+      headers: { Accept: 'application/json' },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(CIMD_FETCH_TIMEOUT_MS),
+    });
+    httpStatus = res.status;
+
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      throw new OAuthError(
+        400,
+        'invalid_client',
+        `CIMD JWKS URL must not redirect (HTTP ${res.status})`,
+      );
+    }
+
+    if (!res.ok) {
+      throw new OAuthError(
+        400,
+        'invalid_client',
+        `Failed to fetch CIMD JWKS (HTTP ${res.status})`,
+      );
+    }
+
+    const rawText = await readResponseWithLimit(res, CIMD_MAX_BODY_BYTES);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new OAuthError(400, 'invalid_client', 'CIMD JWKS document is not valid JSON');
+    }
+
+    if (!isValidJwksObject(parsed)) {
+      throw new OAuthError(400, 'invalid_client', 'CIMD JWKS document must contain a non-empty keys array');
+    }
+
+    const ttlSec = parseCacheTtlSeconds(res.headers.get('cache-control'));
+    const nowIso = nowUtcIso();
+    const expiresAtIso = new Date(Date.now() + ttlSec * 1000).toISOString();
+    const metadataJson = JSON.stringify(parsed);
+
+    await db
+      .insert(oauthCimdCache)
+      .values({
+        clientId: cacheKey,
+        metadataJson,
+        expiresAt: expiresAtIso,
+        fetchedAt: nowIso,
+      })
+      .onConflictDoUpdate({
+        target: oauthCimdCache.clientId,
+        set: {
+          metadataJson,
+          expiresAt: expiresAtIso,
+          fetchedAt: nowIso,
+        },
+      });
+
+    logger?.info('oauth.cimd.jwks_fetch', {
+      jwks_uri: jwksUri,
+      cacheHit: false,
+      httpStatus,
+    });
+
+    return { jwks: parsed, cacheHit: false };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'CIMD JWKS fetch failed';
+    logger?.warn('oauth.cimd.jwks_fetch', {
+      jwks_uri: jwksUri,
+      cacheHit: false,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      errorReason: reason,
+    });
+    if (err instanceof OAuthError) {
+      throw err;
+    }
+    throw new OAuthError(400, 'invalid_client', `Failed to load CIMD JWKS: ${reason}`);
   }
 }

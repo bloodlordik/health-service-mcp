@@ -1,10 +1,11 @@
 import { and, eq, isNull } from 'drizzle-orm';
+import { createLocalJWKSet, decodeJwt, errors as joseErrors, jwtVerify, type JSONWebKeySet } from 'jose';
 import type { AppConfig } from '../core/config.js';
 import type { Logger } from '../core/logger.js';
 import { nowUtcIso } from '../core/time.js';
 import type { DbClient } from '../db/client.js';
 import { oauthAuthorizationCodes, oauthClients, refreshTokens, users } from '../db/schema.js';
-import { isCimdClientId, resolveCimdClient } from './cimd.service.js';
+import { fetchCimdJwks, isCimdClientId, resolveCimdClient } from './cimd.service.js';
 import {
   constantTimeEqualString,
   generateOpaqueToken,
@@ -36,7 +37,26 @@ export class OAuthError extends Error {
 }
 
 export type OAuthClientType = 'static' | 'dcr' | 'cimd';
-export type OAuthTokenAuthMethod = 'none' | 'client_secret_post' | 'client_secret_basic';
+export type OAuthDcrAuthMethod = 'none' | 'client_secret_post' | 'client_secret_basic';
+export type OAuthTokenAuthMethod =
+  | 'none'
+  | 'client_secret_post'
+  | 'client_secret_basic'
+  | 'private_key_jwt';
+
+const JWT_BEARER_ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
+const ALLOWED_PRIVATE_KEY_JWT_ALGS: readonly string[] = [
+  'RS256',
+  'RS384',
+  'RS512',
+  'PS256',
+  'PS384',
+  'PS512',
+  'ES256',
+  'ES384',
+  'ES512',
+  'EdDSA',
+];
 
 export interface ResolvedOAuthClient {
   type: OAuthClientType;
@@ -46,6 +66,10 @@ export interface ResolvedOAuthClient {
   logoUri?: string;
   redirectUris: string[];
   tokenEndpointAuthMethod: OAuthTokenAuthMethod | 'client_secret_both';
+  tokenEndpointAuthMethodsSupported?: string[];
+  tokenEndpointAuthSigningAlg?: string;
+  jwksUri?: string;
+  jwks?: JSONWebKeySet;
   clientSecretHash?: string | null;
 }
 
@@ -59,7 +83,7 @@ export const GOOGLE_ALLOWED_REDIRECT_PREFIXES: readonly string[] = [
 ];
 
 const SUPPORTED_GRANT_TYPES = new Set(['authorization_code', 'refresh_token']);
-const SUPPORTED_AUTH_METHODS = new Set<OAuthTokenAuthMethod>([
+const SUPPORTED_AUTH_METHODS = new Set<OAuthDcrAuthMethod>([
   'none',
   'client_secret_post',
   'client_secret_basic',
@@ -214,7 +238,7 @@ export interface DcrRegistrationResponse {
   redirect_uris: string[];
   grant_types: string[];
   response_types: string[];
-  token_endpoint_auth_method: OAuthTokenAuthMethod;
+  token_endpoint_auth_method: OAuthDcrAuthMethod;
   client_name?: string;
   client_uri?: string;
   logo_uri?: string;
@@ -250,17 +274,17 @@ export async function registerOAuthClient(
     redirectUris.push(item);
   }
 
-  let authMethod: OAuthTokenAuthMethod = 'none';
+  let authMethod: OAuthDcrAuthMethod = 'none';
   if (body['token_endpoint_auth_method'] !== undefined) {
     const rawMethod = body['token_endpoint_auth_method'];
-    if (typeof rawMethod !== 'string' || !SUPPORTED_AUTH_METHODS.has(rawMethod as OAuthTokenAuthMethod)) {
+    if (typeof rawMethod !== 'string' || !SUPPORTED_AUTH_METHODS.has(rawMethod as OAuthDcrAuthMethod)) {
       throw new OAuthError(
         400,
         'invalid_client_metadata',
         'token_endpoint_auth_method must be one of: none, client_secret_post, client_secret_basic',
       );
     }
-    authMethod = rawMethod as OAuthTokenAuthMethod;
+    authMethod = rawMethod as OAuthDcrAuthMethod;
   }
 
   let grantTypes = ['authorization_code', 'refresh_token'];
@@ -383,7 +407,15 @@ export async function resolveOAuthClient(
       clientUri: meta.clientUri,
       logoUri: meta.logoUri,
       redirectUris: meta.redirectUris,
-      tokenEndpointAuthMethod: 'none',
+      tokenEndpointAuthMethod: meta.tokenEndpointAuthMethod,
+      ...(meta.tokenEndpointAuthMethodsSupported
+        ? { tokenEndpointAuthMethodsSupported: meta.tokenEndpointAuthMethodsSupported }
+        : {}),
+      ...(meta.tokenEndpointAuthSigningAlg
+        ? { tokenEndpointAuthSigningAlg: meta.tokenEndpointAuthSigningAlg }
+        : {}),
+      ...(meta.jwksUri ? { jwksUri: meta.jwksUri } : {}),
+      ...(meta.jwks ? { jwks: meta.jwks } : {}),
     };
   }
 
@@ -408,8 +440,8 @@ export async function resolveOAuthClient(
     redirectUris = [];
   }
 
-  const method = SUPPORTED_AUTH_METHODS.has(row.tokenEndpointAuthMethod as OAuthTokenAuthMethod)
-    ? (row.tokenEndpointAuthMethod as OAuthTokenAuthMethod)
+  const method = SUPPORTED_AUTH_METHODS.has(row.tokenEndpointAuthMethod as OAuthDcrAuthMethod)
+    ? (row.tokenEndpointAuthMethod as OAuthDcrAuthMethod)
     : 'none';
 
   return {
@@ -438,14 +470,139 @@ export interface AuthenticatedOAuthClient {
   hasBasicAuth: boolean;
 }
 
+async function verifyPrivateKeyJwtAssertion(
+  db: DbClient,
+  config: AppConfig,
+  client: ResolvedOAuthClient,
+  clientAssertion: string,
+  baseUrl: string,
+  logger?: Logger,
+): Promise<void> {
+  const supportsPrivateKeyJwt =
+    client.tokenEndpointAuthMethod === 'private_key_jwt' ||
+    Boolean(client.tokenEndpointAuthMethodsSupported?.includes('private_key_jwt'));
+  if (!supportsPrivateKeyJwt) {
+    throw new OAuthError(401, 'invalid_client', 'Client is not configured for private_key_jwt');
+  }
+
+  let algorithms: string[] = [...ALLOWED_PRIVATE_KEY_JWT_ALGS];
+  if (client.tokenEndpointAuthSigningAlg) {
+    if (!ALLOWED_PRIVATE_KEY_JWT_ALGS.includes(client.tokenEndpointAuthSigningAlg)) {
+      throw new OAuthError(
+        401,
+        'invalid_client',
+        `Unsupported client assertion signing alg: ${client.tokenEndpointAuthSigningAlg}`,
+      );
+    }
+    algorithms = [client.tokenEndpointAuthSigningAlg];
+  }
+
+  const expectedAudience = [baseUrl, `${baseUrl}/oauth/token`, `${baseUrl}/oauth/revoke`];
+
+  const verifyWithJwks = async (jwks: JSONWebKeySet) => {
+    const localJwks = createLocalJWKSet(jwks);
+    await jwtVerify(clientAssertion, localJwks, {
+      algorithms,
+      issuer: client.clientId,
+      subject: client.clientId,
+      audience: expectedAudience,
+      clockTolerance: 30,
+    });
+  };
+
+  let jwks: JSONWebKeySet;
+  let fromCache = false;
+  if (client.jwks) {
+    jwks = client.jwks;
+  } else if (client.jwksUri) {
+    try {
+      const fetched = await fetchCimdJwks(db, config, client.jwksUri, { logger });
+      jwks = fetched.jwks;
+      fromCache = fetched.cacheHit;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch JWKS';
+      throw new OAuthError(401, 'invalid_client', msg);
+    }
+  } else {
+    throw new OAuthError(401, 'invalid_client', 'Client has no jwks or jwks_uri configured');
+  }
+
+  try {
+    await verifyWithJwks(jwks);
+  } catch (err) {
+    if (err instanceof joseErrors.JWKSNoMatchingKey && fromCache && client.jwksUri) {
+      try {
+        const refetched = await fetchCimdJwks(db, config, client.jwksUri, {
+          bypassCache: true,
+          logger,
+        });
+        await verifyWithJwks(refetched.jwks);
+        return;
+      } catch (retryErr) {
+        const msg = retryErr instanceof Error ? retryErr.message : 'Invalid client assertion';
+        throw new OAuthError(401, 'invalid_client', `Invalid client_assertion: ${msg}`);
+      }
+    }
+    const msg = err instanceof Error ? err.message : 'Invalid client assertion';
+    throw new OAuthError(401, 'invalid_client', `Invalid client_assertion: ${msg}`);
+  }
+}
+
 export async function authenticateOAuthClient(
   db: DbClient,
   authHeader: string | undefined,
   body: Record<string, string | undefined>,
   config: AppConfig,
+  baseUrl: string,
   logger?: Logger,
 ): Promise<AuthenticatedOAuthClient> {
   const hasBasicAuth = Boolean(authHeader && authHeader.startsWith('Basic '));
+  const assertionType = body['client_assertion_type'];
+  const clientAssertion = body['client_assertion'];
+
+  // RFC 7523 private_key_jwt client authentication
+  if (assertionType !== undefined || clientAssertion !== undefined) {
+    if (hasBasicAuth) {
+      throw new OAuthError(401, 'invalid_client', 'Cannot combine Basic auth with client_assertion');
+    }
+    if (assertionType !== JWT_BEARER_ASSERTION_TYPE) {
+      throw new OAuthError(401, 'invalid_client', 'Unsupported client_assertion_type');
+    }
+    if (!clientAssertion || !clientAssertion.trim()) {
+      throw new OAuthError(401, 'invalid_client', 'Missing client_assertion');
+    }
+
+    let candidateClientId = body['client_id']?.trim() || undefined;
+    if (!candidateClientId) {
+      try {
+        const decoded = decodeJwt(clientAssertion);
+        if (typeof decoded.sub === 'string' && decoded.sub.trim()) {
+          candidateClientId = decoded.sub.trim();
+        } else if (typeof decoded.iss === 'string' && decoded.iss.trim()) {
+          candidateClientId = decoded.iss.trim();
+        }
+      } catch {
+        throw new OAuthError(401, 'invalid_client', 'Malformed client_assertion JWT');
+      }
+    }
+
+    if (!candidateClientId) {
+      throw new OAuthError(401, 'invalid_client', 'Missing client_id in request or client_assertion');
+    }
+
+    let client: ResolvedOAuthClient;
+    try {
+      client = await resolveOAuthClient(db, config, candidateClientId, logger);
+    } catch (err) {
+      if (err instanceof OAuthError) {
+        throw new OAuthError(401, 'invalid_client', err.errorDescription);
+      }
+      throw err;
+    }
+
+    await verifyPrivateKeyJwtAssertion(db, config, client, clientAssertion.trim(), baseUrl, logger);
+    return { client, clientAuthMethod: 'private_key_jwt', hasBasicAuth: false };
+  }
 
   let rawId: string | undefined;
   let decodedId: string | undefined;
@@ -512,8 +669,11 @@ export async function authenticateOAuthClient(
     }
   }
 
-  // Public clients (CIMD and DCR with token_endpoint_auth_method='none')
-  if (client.tokenEndpointAuthMethod === 'none') {
+  // Public clients (CIMD allowing 'none' and DCR with token_endpoint_auth_method='none')
+  const allowsNone =
+    client.tokenEndpointAuthMethod === 'none' ||
+    (client.type === 'cimd' && Boolean(client.tokenEndpointAuthMethodsSupported?.includes('none')));
+  if (allowsNone) {
     if (hasBasicAuth) {
       throw new OAuthError(401, 'invalid_client', 'Public client must not use Basic authentication');
     }
@@ -525,6 +685,10 @@ export async function authenticateOAuthClient(
         .catch(() => {});
     }
     return { client, clientAuthMethod: 'none', hasBasicAuth: false };
+  }
+
+  if (client.tokenEndpointAuthMethod === 'private_key_jwt') {
+    throw new OAuthError(401, 'invalid_client', 'Missing client_assertion for private_key_jwt client');
   }
 
   // Confidential clients require client_secret

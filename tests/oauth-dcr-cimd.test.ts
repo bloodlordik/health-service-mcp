@@ -1,4 +1,5 @@
 import { eq } from 'drizzle-orm';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sha256Base64Url } from '../src/auth/crypto.js';
 import { createLogger, redact } from '../src/core/logger.js';
@@ -642,6 +643,7 @@ describe('OAuth 2.1 DCR, CIMD, RFC 8707 & Structured Logging', () => {
       password: 'MyPassword!',
       password_hash: 'pbkdf2_sha256$...',
       client_secret: 'dcs_secret',
+      client_assertion: 'header.payload.sig',
       code: 'auth-code-value',
       code_verifier: 'pkce-verifier',
       access_token: 'access-jwt',
@@ -662,6 +664,7 @@ describe('OAuth 2.1 DCR, CIMD, RFC 8707 & Structured Logging', () => {
       'password',
       'password_hash',
       'client_secret',
+      'client_assertion',
       'code',
       'code_verifier',
       'access_token',
@@ -762,6 +765,218 @@ describe('OAuth 2.1 DCR, CIMD, RFC 8707 & Structured Logging', () => {
         expect(typeof entry['event']).toBe('string');
         expect(typeof entry['requestId']).toBe('string');
       }
+    } finally {
+      ctx.close();
+    }
+  });
+
+  it('supports ChatGPT-style CIMD with private_key_jwt (RFC 7523), JWKS caching, and fallback none auth', async () => {
+    const ctx = await createTestApp({ PUBLIC_BASE_URL });
+    try {
+      const email = 'chatgpt-cimd@example.com';
+      const password = 'StrongPassword123!';
+      await registerTestUser(ctx.app, email, password);
+
+      const { publicKey, privateKey } = await generateKeyPair('RS256');
+      const { privateKey: wrongPrivateKey } = await generateKeyPair('RS256');
+      const pubJwk = await exportJWK(publicKey);
+      pubJwk.kid = 'cimd-test-kid-1';
+      pubJwk.use = 'sig';
+      pubJwk.alg = 'RS256';
+
+      const chatgptClientId = 'https://chatgpt.com/oauth/test123/client.json';
+      const chatgptRedirect = 'https://chatgpt.com/connector/oauth/test123';
+      const chatgptJwksUri = 'https://chatgpt.com/oauth/jwks.json';
+
+      const strictJwtClientId = 'https://strict.example.com/oauth/client.json';
+      const strictJwtRedirect = 'https://strict.example.com/oauth/callback';
+      const strictJwksUri = 'https://strict.example.com/oauth/jwks.json';
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === chatgptClientId) {
+          return new Response(
+            JSON.stringify({
+              client_id: chatgptClientId,
+              client_name: 'ChatGPT',
+              client_uri: 'https://chatgpt.com/',
+              redirect_uris: [chatgptRedirect],
+              token_endpoint_auth_method: 'private_key_jwt',
+              token_endpoint_auth_methods_supported: ['none', 'private_key_jwt'],
+              grant_types: ['authorization_code', 'refresh_token'],
+              response_types: ['code'],
+              token_endpoint_auth_signing_alg: 'RS256',
+              jwks_uri: chatgptJwksUri,
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' },
+            },
+          );
+        }
+        if (url === strictJwtClientId) {
+          return new Response(
+            JSON.stringify({
+              client_id: strictJwtClientId,
+              client_name: 'Strict Private Key JWT Client',
+              redirect_uris: [strictJwtRedirect],
+              token_endpoint_auth_method: 'private_key_jwt',
+              token_endpoint_auth_signing_alg: 'RS256',
+              jwks_uri: strictJwksUri,
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' },
+            },
+          );
+        }
+        if (url === chatgptJwksUri || url === strictJwksUri) {
+          return new Response(JSON.stringify({ keys: [pubJwk] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      });
+
+      const authorizeCode = async (clientId: string, redirectUri: string, codeChallenge: string) => {
+        const res = await ctx.app.request('/oauth/authorize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: formBody({
+            response_type: 'code',
+            client_id: clientId,
+            redirect_uri: redirectUri,
+            code_challenge: codeChallenge,
+            code_challenge_method: 'S256',
+            scope: 'mcp',
+            resource: RESOURCE_URL,
+            email,
+            password,
+          }),
+        });
+        expect(res.status).toBe(302);
+        return new URL(res.headers.get('location')!).searchParams.get('code')!;
+      };
+
+      const signAssertion = async (clientId: string, key: typeof privateKey) =>
+        new SignJWT({})
+          .setProtectedHeader({ alg: 'RS256', kid: 'cimd-test-kid-1' })
+          .setIssuer(clientId)
+          .setSubject(clientId)
+          .setAudience(`${PUBLIC_BASE_URL}/oauth/token`)
+          .setJti(crypto.randomUUID())
+          .setIssuedAt()
+          .setExpirationTime('60s')
+          .sign(key);
+
+      // 1) ChatGPT GET /oauth/authorize works and displays "ChatGPT"
+      const pkce1 = await createPkcePair('chatgpt-pkce-verifier-1-0123456789abcdef');
+      const getRes = await ctx.app.request(
+        `/oauth/authorize?${new URLSearchParams({
+          response_type: 'code',
+          client_id: chatgptClientId,
+          redirect_uri: chatgptRedirect,
+          code_challenge: pkce1.codeChallenge,
+          code_challenge_method: 'S256',
+          scope: 'mcp',
+          resource: RESOURCE_URL,
+        }).toString()}`,
+      );
+      expect(getRes.status).toBe(200);
+      expect(await getRes.text()).toContain('ChatGPT');
+
+      // 2) ChatGPT exchanges code using private_key_jwt (with client_id omitted from body per RFC 7523 §2.2)
+      const code1 = await authorizeCode(chatgptClientId, chatgptRedirect, pkce1.codeChallenge);
+      const assertion1 = await signAssertion(chatgptClientId, privateKey);
+      const tokenRes1 = await ctx.app.request('/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: formBody({
+          grant_type: 'authorization_code',
+          code: code1,
+          redirect_uri: chatgptRedirect,
+          code_verifier: pkce1.codeVerifier,
+          resource: RESOURCE_URL,
+          client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+          client_assertion: assertion1,
+        }),
+      });
+      expect(tokenRes1.status).toBe(200);
+      const tokens1 = await tokenRes1.json<{ access_token: string; refresh_token: string }>();
+
+      // Verify /mcp accepts token
+      const mcpRes = await ctx.app.request('/mcp', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokens1.access_token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      });
+      expect(mcpRes.status).toBe(200);
+
+      // Verify JWKS was fetched once and cached
+      expect(fetchSpy.mock.calls.filter(([u]) => u === chatgptJwksUri).length).toBe(1);
+      const [cachedJwks] = await ctx.handle.db
+        .select()
+        .from(oauthCimdCache)
+        .where(eq(oauthCimdCache.clientId, `jwks:${chatgptJwksUri}`))
+        .limit(1);
+      expect(cachedJwks).toBeTruthy();
+
+      // 3) ChatGPT fallback to 'none' (listed in token_endpoint_auth_methods_supported) also works
+      const pkce2 = await createPkcePair('chatgpt-pkce-verifier-2-0123456789abcdef');
+      const code2 = await authorizeCode(chatgptClientId, chatgptRedirect, pkce2.codeChallenge);
+      const tokenRes2 = await ctx.app.request('/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: formBody({
+          grant_type: 'authorization_code',
+          client_id: chatgptClientId,
+          code: code2,
+          redirect_uri: chatgptRedirect,
+          code_verifier: pkce2.codeVerifier,
+          resource: RESOURCE_URL,
+        }),
+      });
+      expect(tokenRes2.status).toBe(200);
+
+      // 4) Strict private_key_jwt-only client rejects missing assertion or wrong key signature
+      const pkce3 = await createPkcePair('strict-pkce-verifier-3-0123456789abcdef');
+      const code3 = await authorizeCode(strictJwtClientId, strictJwtRedirect, pkce3.codeChallenge);
+
+      const missingAssertionRes = await ctx.app.request('/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: formBody({
+          grant_type: 'authorization_code',
+          client_id: strictJwtClientId,
+          code: code3,
+          redirect_uri: strictJwtRedirect,
+          code_verifier: pkce3.codeVerifier,
+        }),
+      });
+      expect(missingAssertionRes.status).toBe(401);
+      expect(await missingAssertionRes.json()).toMatchObject({ error: 'invalid_client' });
+
+      const wrongAssertion = await signAssertion(strictJwtClientId, wrongPrivateKey);
+      const wrongSigRes = await ctx.app.request('/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: formBody({
+          grant_type: 'authorization_code',
+          client_id: strictJwtClientId,
+          code: code3,
+          redirect_uri: strictJwtRedirect,
+          code_verifier: pkce3.codeVerifier,
+          client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+          client_assertion: wrongAssertion,
+        }),
+      });
+      expect(wrongSigRes.status).toBe(401);
+      expect(await wrongSigRes.json()).toMatchObject({ error: 'invalid_client' });
     } finally {
       ctx.close();
     }

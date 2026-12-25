@@ -21,6 +21,7 @@ const REDACTED_KEYS = new Set([
   'password',
   'passwordhash',
   'clientsecret',
+  'clientassertion',
   'code',
   'codeverifier',
   'accesstoken',
